@@ -12,7 +12,7 @@
 # neither emulation nor a C cross compiler is needed, and the binary is static.
 
 # golang:1.27.4-bookworm, index digest as of 2026-11-13.
-FROM --platform=$BUILDPLATFORM golang:1.27.4-bookworm@sha256:4fa7c968ba93f1635670522dbb01a2c78150443e1385746924566079f36570ea AS build
+FROM --platform=$BUILDPLATFORM golang:1.27.4-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34 AS build
 
 ARG TARGETARCH
 ARG VERSION=dev
