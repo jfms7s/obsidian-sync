@@ -14,4 +14,4 @@ const driverName = "sqlite"
 // a test names it: bumping modernc.org/sqlite changes it; check
 // https://www.sqlite.org/cves.html for the new version before updating the
 // constant.
-const bundledSQLiteVersion = "3.53.4"
+const bundledSQLiteVersion = "3.54.1"
