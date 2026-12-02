@@ -91,7 +91,11 @@ export async function settle(clients: SimClient[], maxRounds = 20): Promise<void
 
 async function fingerprint(c: SimClient): Promise<string> {
   const entries = [...c.adapter.snapshot().entries()].sort(([a], [b]) => (a < b ? -1 : 1));
-  return `${await c.state.getCursor()}|${entries.map(([p, d]) => `${p}:${Buffer.from(d).toString('base64')}`).join(',')}`;
+  // The commits it sent too: a cycle whose push committed ends with its cursor and files as they
+  // were (the commit is pulled by the next cycle), so without it a vault would look settled with
+  // a commit the other devices have not seen.
+  const commits = c.net.count('POST', '/commit');
+  return `${commits}|${await c.state.getCursor()}|${entries.map(([p, d]) => `${p}:${Buffer.from(d).toString('base64')}`).join(',')}`;
 }
 
 async function isQuiet(c: SimClient): Promise<boolean> {
