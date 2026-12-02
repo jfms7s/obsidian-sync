@@ -102,3 +102,18 @@ it('notices a restored server when a new commit takes the seq of this device\'s 
   for (const d of [a, b, c]) expect(files(d.adapter)).toEqual({ 'base.md': 'base\n', 'mine.md': 'mine\n', 'theirs.md': 'theirs\n' });
   expect(a.events).toContainEqual(expect.objectContaining({ type: 'notice', code: 'SERVER_ROLLBACK' }));
 });
+
+it('settles only once a commit made by the last cycle of a round has reached the other devices', async () => {
+  const user = await newUser(srv);
+  const a = await makeClient(srv, user, { name: 'Laptop', vault: 'create' });
+  const backup = await srv.snapshot(); // the empty vault
+  await a.adapter.write('x.md', text('x\n'));
+  await a.engine.runCycle(); // commits x.md; its cursor is still 0, the next cycle would pull it
+  await srv.restore(backup); // forgets x.md; only Laptop still has it
+  const b = await makeClient(srv, user, { name: 'Phone', vault: a.vaultId });
+
+  // Laptop's first cycle finds the rollback and its second pushes x.md again, which
+  // leaves its cursor and files as they were: only its commit count shows it.
+  await settle([b, a]);
+  expect(files(b.adapter)['x.md']).toBe('x\n');
+});
