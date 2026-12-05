@@ -360,6 +360,29 @@ The plugin tests start the real `obsync` server; the convergence suite runs thre
 
 Releases are made by pushing a tag `X.Y.Z` that matches `manifest.json` (no `v`): the release workflow runs 1,000 convergence seeds, builds the binaries, the plugin files, `obsync-cli.mjs` and the multi-arch images (`obsync`, the server, and `obsync-cli`), and publishes them together.
 
+## Mutation testing
+
+[Gremlins](https://gremlins.dev) v0.7.0 mutates the server's Go code and checks that the tests notice. Config: `server/.gremlins.yaml`; run it from `server/`, where `go.mod` is. The plugin is not mutated yet.
+
+- **Scope:** the core server packages: `internal/api`, `auth`, `blob`, `bus`, `hub`, `jobs`, `store`, `syncsvc`, `vaultsvc` and the small helpers they use (`apperr`, `clientip`, `ids`, `limits`, `ratelimit`). The whole module took over 45 minutes locally, so these are left out: `cmd/` (the `obsync` and `vectorgen` entry points), `internal/admin` (the operator CLI), `internal/app` (wiring), `internal/config` (config parsing) and `internal/metrics` (the Prometheus exposition), as well as `internal/gen/` (generated protobuf code) and the shared test helpers `internal/blob/blobtest`, `internal/bus/bustest` and `internal/store/storetest` (test code in all but file name). `exclude-files` takes regexes matched against paths from `server/`, not globs. The scope is written in three places that must stay in sync: `server/.gremlins.yaml`, the `paths:` list and the changed-files filter in `.github/workflows/mutation.yml`.
+- **Run it locally** (Gremlins 0.7.0 needs Go 1.27 to build; `GOTOOLCHAIN=auto` fetches it):
+
+  ```bash
+  GOTOOLCHAIN=auto go install github.com/go-gremlins/gremlins/cmd/gremlins@v0.7.0
+  mkdir -p ~/.cache/mutation-tmp
+  cd server && TMPDIR=~/.cache/mutation-tmp gremlins unleash --output gremlins.json
+  ```
+
+  `gremlins unleash --dry-run` lists the mutants without running them. If coverage fails with `go: no such tool "covdata"`, the Go toolchain that `go.mod` selected was downloaded as a module and lacks that tool; run with another patch release of the same Go, e.g. `GOTOOLCHAIN=go1.27.4`.
+- **Score:** Gremlins' *efficacy*, KILLED / (KILLED + LIVED). Timed-out, not-covered and not-viable mutants are left out of it; *mutant coverage* (KILLED + LIVED over all mutants) is printed beside it. Each mutant runs only its own package's tests (`go test -failfast <pkg>`, without `-race`), so code that only another package's tests exercise counts as covered but cannot be killed there. The plugin's server tests do not count either.
+- **Baseline** (2026-12-05, `d596b5c`): efficacy **89.80%**, mutant coverage 90.74%. 825 mutants: 669 killed, 76 lived, 4 timed out, 76 not covered, 0 not viable. About 40 minutes locally with 2 workers.
+- **Threshold:** `threshold.efficacy: 84` in `server/.gremlins.yaml` (baseline rounded down, minus 5). Below it, `gremlins unleash` exits non-zero.
+- **Timeouts:** `timeout-coefficient: 3`, so a mutant's `go test` is stopped after three times the unmutated coverage run and counts as TIMED OUT. The hub, the bus and the jobs runner loop until they are cancelled, and a mutated loop condition can spin forever; this is what stops it. In the baseline, 4 mutants timed out (a TOTP window loop counting down, a zero verify-concurrency limit that blocks every password check, and an error check in the trash purge).
+- **CI:** `.github/workflows/mutation.yml`, never a required check. The full run is weekly (Wednesday 05:27 UTC) and on `workflow_dispatch`, and fails below the threshold. On pull requests that touch an in-scope Go file, `gremlins unleash --diff` mutates only the changed lines and reports without failing the PR; a PR that changes only `server/.gremlins.yaml` or the workflow gets a `--dry-run` config check instead.
+- **Report:** `server/gremlins.json` (git-ignored) locally; in CI the `mutation-report` artifact (14 days). Survivors worth a test are tracked outside the repo.
+- **Equivalent mutants:** mark the line with a `//nomutant:<type>` directive and the reason, e.g. `if n > max { //nomutant:conditionals-boundary n == max behaves the same`. The colon form survives `gofmt`; `//nomutant:all` suppresses every mutator, and the directive on its own line above a function or statement covers all of it. Suppressed mutants show as SKIPPED. To drop a whole file, add it to `exclude-files` with a comment.
+- **No network:** the server makes no outbound connections (a remote database URL is refused before any connection), and the tests listen on `127.0.0.1:0` or `httptest`, so a mutant cannot reach a real server.
+
 ## License
 
 [MIT](LICENSE)
