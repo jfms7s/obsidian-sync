@@ -1,0 +1,31 @@
+# Mutation testing with Gremlins v0.7.0 (see the README's "Mutation testing").
+# Run from server/, where go.mod is. Scope: the core packages (sync, vault, auth,
+# store, blob, bus, hub, jobs, api and the small helpers they use). The whole
+# module took over 45 minutes locally, so the cmd/ entry points, the operator CLI
+# (admin), the wiring (app), config parsing (config), the metrics exposition
+# (metrics), the generated protobuf code and the shared test helpers are left out.
+# Keep the excludes in sync with the paths: list and the changed-files filter in
+# .github/workflows/mutation.yml.
+unleash:
+  workers: 2
+  # Each mutant's `go test` gets 3x the baseline coverage run before it counts as
+  # TIMED OUT (the hub, the bus and the jobs runner loop until cancelled, and a
+  # mutated loop condition can spin forever).
+  timeout-coefficient: 3
+  threshold:
+    efficacy: 84   # baseline 89.80 (2026-12-05), floor - 5
+  # Regexes matched against paths relative to the module root (server/), not globs.
+  exclude-files:
+    - ^cmd/
+    # Outside the core scope (time budget, see above).
+    - ^internal/admin/
+    - ^internal/app/
+    - ^internal/config/
+    - ^internal/metrics/
+    # protoc-gen-go output (buf generate).
+    - ^internal/gen/
+    # Contract suites and fixtures that other packages' tests call; test code in
+    # all but file name.
+    - ^internal/blob/blobtest/
+    - ^internal/bus/bustest/
+    - ^internal/store/storetest/
