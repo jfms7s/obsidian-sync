@@ -41,7 +41,9 @@ jobs:
   mutation:
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    # The local baseline took about 40 minutes with 2 workers; CI runners have been
+    # about 2.5x slower for mutation runs, so about 100 minutes is expected here.
+    timeout-minutes: 180
     defaults:
       run:
         working-directory: server
