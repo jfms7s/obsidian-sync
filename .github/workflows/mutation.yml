@@ -1,0 +1,187 @@
+name: Mutation testing
+
+# Not a required check. The weekly run enforces threshold.efficacy from
+# server/.gremlins.yaml; the pull-request job only reports on the lines the PR adds
+# or changes. Gremlins runs from server/, where go.mod is.
+on:
+  schedule:
+    - cron: '27 5 * * 3'
+  workflow_dispatch: {}
+  pull_request:
+    # The mutated Go files: every non-test .go file under server/ outside the
+    # exclude-files in server/.gremlins.yaml (^cmd/, admin, app, config, metrics,
+    # ^internal/gen/ and the three test-helper packages). Keep in sync with
+    # server/.gremlins.yaml and the changed-files filter below.
+    paths:
+      - 'server/**.go'
+      - '!server/**_test.go'
+      - '!server/cmd/**'
+      - '!server/internal/admin/**'
+      - '!server/internal/app/**'
+      - '!server/internal/config/**'
+      - '!server/internal/metrics/**'
+      - '!server/internal/gen/**'
+      - '!server/internal/blob/blobtest/**'
+      - '!server/internal/bus/bustest/**'
+      - '!server/internal/store/storetest/**'
+      - 'server/.gremlins.yaml'
+      - '.github/workflows/mutation.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mutation-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  GREMLINS_VERSION: v0.7.0
+
+jobs:
+  mutation:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    # The local baseline took about 40 minutes with 2 workers; CI runners have been
+    # about 2.5x slower for mutation runs, so about 100 minutes is expected here.
+    timeout-minutes: 180
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+
+      # Restore and save are separate steps so a run that fails (e.g. below the threshold)
+      # still saves the binary it built.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: gremlins-cache
+        with:
+          path: ~/.cache/gremlins-bin
+          key: gremlins-${{ env.GREMLINS_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+
+      # Gremlins v0.7.0 needs Go 1.27 to build: GOTOOLCHAIN=auto fetches it for the
+      # install if go.mod's toolchain is older (setup-go exports GOTOOLCHAIN=local). The
+      # mutants themselves run on go.mod's toolchain from setup-go.
+      - name: Install Gremlins
+        id: install-gremlins
+        if: steps.gremlins-cache.outputs.cache-hit != 'true'
+        env:
+          GOTOOLCHAIN: auto
+        run: GOBIN="$HOME/.cache/gremlins-bin" go install "github.com/go-gremlins/gremlins/cmd/gremlins@$GREMLINS_VERSION"
+
+      - name: Add Gremlins to PATH
+        run: echo "$HOME/.cache/gremlins-bin" >> "$GITHUB_PATH"
+
+      # Fails when efficacy drops below threshold.efficacy in server/.gremlins.yaml.
+      - name: Mutation run
+        run: gremlins unleash --output gremlins.json
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: mutation-report
+          path: server/gremlins.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: always() && steps.gremlins-cache.outputs.cache-hit != 'true' && steps.install-gremlins.outcome == 'success'
+        with:
+          path: ~/.cache/gremlins-bin
+          key: gremlins-${{ env.GREMLINS_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+
+  mutation-diff:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Gremlins' --diff mutates every covered line when the diff has no hunks at all, so the
+      # mutation run only starts when an in-scope Go file changed. Run from server/, so the
+      # pathspecs and the listed paths are relative to the module root, like the
+      # exclude-files regexes. Keep the pathspec in sync with server/.gremlins.yaml's
+      # exclude-files and the paths: list above.
+      - name: Changed source files
+        id: changed
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          files=$(git diff --name-only --relative --diff-filter=AMR "origin/$BASE_REF...HEAD" -- \
+            ':(glob)**/*.go' \
+            ':(glob,exclude)**/*_test.go' ':(glob,exclude)cmd/**' \
+            ':(glob,exclude)internal/admin/**' ':(glob,exclude)internal/app/**' \
+            ':(glob,exclude)internal/config/**' ':(glob,exclude)internal/metrics/**' \
+            ':(glob,exclude)internal/gen/**' \
+            ':(glob,exclude)internal/blob/blobtest/**' ':(glob,exclude)internal/bus/bustest/**' \
+            ':(glob,exclude)internal/store/storetest/**' \
+            | paste -sd, -)
+          echo "files=$files" >> "$GITHUB_OUTPUT"
+          if [ -z "$files" ]; then
+            echo "No mutated Go file changed: the config is checked with a dry run instead."
+          else
+            echo "Mutating the changed lines of: $files"
+          fi
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+
+      # Restore and save are separate steps so a run that fails (e.g. below the threshold)
+      # still saves the binary it built.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: gremlins-cache
+        with:
+          path: ~/.cache/gremlins-bin
+          key: gremlins-${{ env.GREMLINS_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install Gremlins
+        id: install-gremlins
+        if: steps.gremlins-cache.outputs.cache-hit != 'true'
+        env:
+          GOTOOLCHAIN: auto
+        run: GOBIN="$HOME/.cache/gremlins-bin" go install "github.com/go-gremlins/gremlins/cmd/gremlins@$GREMLINS_VERSION"
+
+      - name: Add Gremlins to PATH
+        run: echo "$HOME/.cache/gremlins-bin" >> "$GITHUB_PATH"
+
+      - name: Mutation run on changed lines (report-only)
+        if: steps.changed.outputs.files != ''
+        continue-on-error: true
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: gremlins unleash --diff "origin/$BASE_REF" --output gremlins.json
+
+      # Only server/.gremlins.yaml or this workflow changed: check that the config loads,
+      # coverage gathers and the mutants are found, without running them.
+      - name: Gremlins config check (report-only)
+        if: steps.changed.outputs.files == ''
+        continue-on-error: true
+        run: gremlins unleash --dry-run
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.changed.outputs.files != ''
+        with:
+          name: mutation-report
+          path: server/gremlins.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: always() && steps.gremlins-cache.outputs.cache-hit != 'true' && steps.install-gremlins.outcome == 'success'
+        with:
+          path: ~/.cache/gremlins-bin
+          key: gremlins-${{ env.GREMLINS_VERSION }}-${{ runner.os }}-${{ runner.arch }}
