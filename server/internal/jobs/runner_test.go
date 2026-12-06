@@ -108,6 +108,127 @@ func TestRunOnceZeroHistoryDaysMeansNoAgeLimit(t *testing.T) {
 	}
 }
 
+// cutoffRunner is a runner with 30-day trash and history retention and a
+// 24-hour GC grace, the settings the cutoff tests below check both sides of.
+func cutoffRunner(st *store.Store, blobs blob.Store, clk *storetest.Clock) *jobs.Runner {
+	return jobs.New(st, blobs, jobs.Config{
+		Interval:  time.Hour,
+		Retention: config.Retention{HistoryDays: 30, TrashDays: 30},
+		GCGrace:   24 * time.Hour,
+	}, clk.Now, discard())
+}
+
+// The trash cutoff lies in the past: a file trashed 29 days ago stays
+// restorable, one trashed 31 days ago is purged.
+func TestRunOnceKeepsTrashYoungerThanTrashDays(t *testing.T) {
+	ctx := context.Background()
+	st, clk := storetest.New(t)
+	blobs, _ := blob.NewFS(t.TempDir())
+	user := storetest.SeedUser(t, st, "alice")
+	vault := storetest.SeedVault(t, st, user.ID)
+	trash := func(file byte) {
+		live := storetest.MustCommit(t, st, storetest.NewVersion(vault.ID, storetest.FileID(file), nil))
+		tomb := storetest.NewVersion(vault.ID, storetest.FileID(file), live.VersionID)
+		tomb.Deleted = true
+		storetest.MustCommit(t, st, tomb)
+	}
+	trash(1)
+	clk.Advance(2 * 24 * time.Hour)
+	trash(2)
+	clk.Advance(29 * 24 * time.Hour) // file 1 was trashed 31 days ago, file 2 29 days ago
+
+	if err := cutoffRunner(st, blobs, clk).RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.Trash(ctx, vault.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || !bytes.Equal(got[0].FileID, storetest.FileID(2)) {
+		t.Fatalf("trash = %d entries, want only file 2 (trashed 29 days ago)", len(got))
+	}
+}
+
+// The history cutoff lies in the past: a version superseded 29 days ago is
+// kept, one superseded 31 days ago is pruned.
+func TestRunOnceKeepsHistoryYoungerThanHistoryDays(t *testing.T) {
+	ctx := context.Background()
+	st, clk := storetest.New(t)
+	blobs, _ := blob.NewFS(t.TempDir())
+	user := storetest.SeedUser(t, st, "alice")
+	vault := storetest.SeedVault(t, st, user.ID)
+	supersede := func(file byte) {
+		v1 := storetest.MustCommit(t, st, storetest.NewVersion(vault.ID, storetest.FileID(file), nil))
+		storetest.MustCommit(t, st, storetest.NewVersion(vault.ID, storetest.FileID(file), v1.VersionID))
+	}
+	supersede(1)
+	clk.Advance(2 * 24 * time.Hour)
+	supersede(2)
+	clk.Advance(29 * 24 * time.Hour) // file 1's v1 was superseded 31 days ago, file 2's 29 days ago
+
+	if err := cutoffRunner(st, blobs, clk).RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		file byte
+		want int
+	}{{1, 1}, {2, 2}} {
+		hist, err := st.History(ctx, vault.ID, storetest.FileID(c.file))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(hist) != c.want {
+			t.Errorf("file %d history = %d versions, want %d", c.file, len(hist), c.want)
+		}
+	}
+}
+
+// The GC cutoff lies in the past: an unreferenced chunk touched an hour ago
+// (its commit may still be on the way) keeps its row and blob, one touched
+// 25 hours ago is collected.
+func TestRunOnceKeepsChunksYoungerThanGCGrace(t *testing.T) {
+	ctx := context.Background()
+	st, clk := storetest.New(t)
+	blobs, err := blob.NewFS(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	user := storetest.SeedUser(t, st, "alice")
+	vault := storetest.SeedVault(t, st, user.ID)
+	putChunk := func(b byte) string {
+		key := "test/" + hex.EncodeToString(storetest.ChunkID(b))
+		if err := blobs.Put(ctx, key, bytes.NewReader([]byte("cipher"))); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.InsertChunk(ctx, store.Chunk{VaultID: vault.ID, ChunkID: storetest.ChunkID(b), BlobKey: key, Size: 6}); err != nil {
+			t.Fatal(err)
+		}
+		return key
+	}
+	oldKey := putChunk(1)
+	clk.Advance(24 * time.Hour)
+	youngKey := putChunk(2)
+	clk.Advance(time.Hour) // chunk 1 was touched 25 hours ago, chunk 2 one hour ago
+
+	if err := cutoffRunner(st, blobs, clk).RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.ChunkBlob(ctx, vault.ID, storetest.ChunkID(1)); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("old chunk row survived: %v", err)
+	}
+	if _, err := blobs.Get(ctx, oldKey); !errors.Is(err, blob.ErrNotFound) {
+		t.Errorf("old chunk blob survived: %v", err)
+	}
+	if _, _, err := st.ChunkBlob(ctx, vault.ID, storetest.ChunkID(2)); err != nil {
+		t.Errorf("young chunk row collected: %v", err)
+	}
+	rc, err := blobs.Get(ctx, youngKey)
+	if err != nil {
+		t.Fatalf("young chunk blob deleted: %v", err)
+	}
+	rc.Close()
+}
+
 func TestRunWithoutIntervalUsesDefault(t *testing.T) {
 	st, clk := storetest.New(t)
 	blobs, _ := blob.NewFS(t.TempDir())
