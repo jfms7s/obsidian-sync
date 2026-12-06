@@ -108,18 +108,26 @@ func TestRunOnceZeroHistoryDaysMeansNoAgeLimit(t *testing.T) {
 	}
 }
 
-// cutoffRunner is a runner with 30-day trash and history retention and a
-// 24-hour GC grace, the settings the cutoff tests below check both sides of.
+// The settings the cutoff tests below check both sides of. Trash and history
+// retention differ so that a runner mixing the two up fails them.
+const (
+	cutoffTrashDays   = 30
+	cutoffHistoryDays = 60
+	cutoffGCGrace     = 24 * time.Hour
+)
+
+// cutoffRunner is a runner with the cutoff settings above.
 func cutoffRunner(st *store.Store, blobs blob.Store, clk *storetest.Clock) *jobs.Runner {
 	return jobs.New(st, blobs, jobs.Config{
 		Interval:  time.Hour,
-		Retention: config.Retention{HistoryDays: 30, TrashDays: 30},
-		GCGrace:   24 * time.Hour,
+		Retention: config.Retention{HistoryDays: cutoffHistoryDays, TrashDays: cutoffTrashDays},
+		GCGrace:   cutoffGCGrace,
 	}, clk.Now, discard())
 }
 
-// The trash cutoff lies in the past: a file trashed 29 days ago stays
-// restorable, one trashed 31 days ago is purged.
+// The trash cutoff lies TrashDays in the past and is exclusive: a file
+// trashed exactly TrashDays ago stays restorable, one trashed a millisecond
+// earlier is purged.
 func TestRunOnceKeepsTrashYoungerThanTrashDays(t *testing.T) {
 	ctx := context.Background()
 	st, clk := storetest.New(t)
@@ -133,9 +141,9 @@ func TestRunOnceKeepsTrashYoungerThanTrashDays(t *testing.T) {
 		storetest.MustCommit(t, st, tomb)
 	}
 	trash(1)
-	clk.Advance(2 * 24 * time.Hour)
+	clk.Advance(time.Millisecond)
 	trash(2)
-	clk.Advance(29 * 24 * time.Hour) // file 1 was trashed 31 days ago, file 2 29 days ago
+	clk.Advance(cutoffTrashDays * 24 * time.Hour) // file 2 was trashed exactly TrashDays ago, file 1 1ms before
 
 	if err := cutoffRunner(st, blobs, clk).RunOnce(ctx); err != nil {
 		t.Fatal(err)
@@ -145,26 +153,29 @@ func TestRunOnceKeepsTrashYoungerThanTrashDays(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(got) != 1 || !bytes.Equal(got[0].FileID, storetest.FileID(2)) {
-		t.Fatalf("trash = %d entries, want only file 2 (trashed 29 days ago)", len(got))
+		t.Fatalf("trash = %d entries, want only file 2 (trashed exactly TrashDays ago)", len(got))
 	}
 }
 
-// The history cutoff lies in the past: a version superseded 29 days ago is
-// kept, one superseded 31 days ago is pruned.
+// The history cutoff lies HistoryDays in the past and is exclusive: a version
+// superseded exactly HistoryDays ago is kept, one superseded a millisecond
+// earlier is pruned.
 func TestRunOnceKeepsHistoryYoungerThanHistoryDays(t *testing.T) {
 	ctx := context.Background()
 	st, clk := storetest.New(t)
 	blobs, _ := blob.NewFS(t.TempDir())
 	user := storetest.SeedUser(t, st, "alice")
 	vault := storetest.SeedVault(t, st, user.ID)
+	// supersede writes v1, then v2 a millisecond later, so v1 itself was
+	// written before the cutoff and only v2's age decides whether v1 goes.
 	supersede := func(file byte) {
 		v1 := storetest.MustCommit(t, st, storetest.NewVersion(vault.ID, storetest.FileID(file), nil))
+		clk.Advance(time.Millisecond)
 		storetest.MustCommit(t, st, storetest.NewVersion(vault.ID, storetest.FileID(file), v1.VersionID))
 	}
-	supersede(1)
-	clk.Advance(2 * 24 * time.Hour)
+	supersede(1) // file 1's v2 is written 1ms before file 2's
 	supersede(2)
-	clk.Advance(29 * 24 * time.Hour) // file 1's v1 was superseded 31 days ago, file 2's 29 days ago
+	clk.Advance(cutoffHistoryDays * 24 * time.Hour) // file 2's v1 was superseded exactly HistoryDays ago, file 1's 1ms before
 
 	if err := cutoffRunner(st, blobs, clk).RunOnce(ctx); err != nil {
 		t.Fatal(err)
@@ -183,9 +194,9 @@ func TestRunOnceKeepsHistoryYoungerThanHistoryDays(t *testing.T) {
 	}
 }
 
-// The GC cutoff lies in the past: an unreferenced chunk touched an hour ago
-// (its commit may still be on the way) keeps its row and blob, one touched
-// 25 hours ago is collected.
+// The GC cutoff lies GCGrace in the past and is exclusive: an unreferenced
+// chunk touched exactly GCGrace ago (its commit may still be on the way)
+// keeps its row and blob, one touched a millisecond earlier is collected.
 func TestRunOnceKeepsChunksYoungerThanGCGrace(t *testing.T) {
 	ctx := context.Background()
 	st, clk := storetest.New(t)
@@ -206,9 +217,9 @@ func TestRunOnceKeepsChunksYoungerThanGCGrace(t *testing.T) {
 		return key
 	}
 	oldKey := putChunk(1)
-	clk.Advance(24 * time.Hour)
+	clk.Advance(time.Millisecond)
 	youngKey := putChunk(2)
-	clk.Advance(time.Hour) // chunk 1 was touched 25 hours ago, chunk 2 one hour ago
+	clk.Advance(cutoffGCGrace) // chunk 2 was touched exactly GCGrace ago, chunk 1 1ms before
 
 	if err := cutoffRunner(st, blobs, clk).RunOnce(ctx); err != nil {
 		t.Fatal(err)
