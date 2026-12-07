@@ -7,6 +7,11 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+
+	"google.golang.org/protobuf/proto"
+
+	obsyncv1 "github.com/jfms7s/obsidian-sync/server/internal/gen/obsync/v1"
+	"github.com/jfms7s/obsidian-sync/server/internal/syncsvc"
 )
 
 func (e *testEnv) putChunk(token, vault string, id []byte, body string) {
@@ -99,5 +104,40 @@ func TestHexIDsMustBeLowercase(t *testing.T) {
 		if status, _ := e.doRaw(tc.method, tc.path, token, []byte("x")); status != 400 {
 			t.Errorf("%s %s = %d, want 400", tc.method, tc.path, status)
 		}
+	}
+}
+
+// The handler's body cap lets through a chunk of exactly
+// MaxChunkCipherBytes; one byte more is refused before it is stored.
+func TestPutChunkAtTheSizeLimit(t *testing.T) {
+	e := newTestEnv(t)
+	e.createUser("alice", "correct horse")
+	token, _ := e.login("alice", "correct horse")
+	vault := e.createVault(token)
+	largest := bytes.Repeat([]byte{0x5a}, syncsvc.MaxChunkCipherBytes)
+	e.putChunk(token, vault, bytes.Repeat([]byte{0x01}, 32), string(largest))
+
+	path := "/v1/vaults/" + vault + "/chunks/" + hex.EncodeToString(bytes.Repeat([]byte{0x02}, 32))
+	if status, data := e.doRaw("PUT", path, token, append(largest, 0x5a)); status != http.StatusRequestEntityTooLarge {
+		t.Fatalf("chunk one byte over = %d %q, want 413", status, data)
+	}
+}
+
+// A zero Content-Length is a declared empty body, not a missing length: the
+// client is told the chunk is empty.
+func TestPutChunkWithZeroContentLength(t *testing.T) {
+	e := newTestEnv(t)
+	e.createUser("alice", "correct horse")
+	token, _ := e.login("alice", "correct horse")
+	vault := e.createVault(token)
+	path := "/v1/vaults/" + vault + "/chunks/" + hex.EncodeToString(bytes.Repeat([]byte{0x03}, 32))
+	status, data := e.doRaw("PUT", path, token, []byte{})
+	var apiErr obsyncv1.Error
+	if err := proto.Unmarshal(data, &apiErr); err != nil {
+		t.Fatalf("status %d with undecodable body %q", status, data)
+	}
+	wantErr(t, status, &apiErr, http.StatusBadRequest, obsyncv1.ErrorCode_ERROR_CODE_INVALID)
+	if !strings.Contains(apiErr.Message, "empty") {
+		t.Fatalf("message = %q, want it to say the chunk is empty", apiErr.Message)
 	}
 }
