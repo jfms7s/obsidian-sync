@@ -123,14 +123,20 @@ describe('a file and a folder wanting the same path', () => {
     await c.engine.runCycle();
     await a.adapter.write('docs/x.md', text('from laptop\n'));
     await a.engine.runCycle(); // the tablet's file meets the folder here
+    // The laptop shadows the new file rather than deleting it as a deletion
+    // the server lost. (The tablet deletes the name later, when it moves its
+    // own file aside for the laptop's folder, so the end state alone cannot
+    // tell the two apart.)
+    expect((await a.state.filesByPath('docs'))[0]).toMatchObject({ deleted: false, shadowed: true, shadowedBy: 'folder' });
+    const docsId = await fileIdFor(a.ring.namingKey, 'docs');
+    const headOfDocs = async () => (await a.api.heads(a.vaultId, null)).heads.find((h) => equalBytes(h.fileId, docsId));
+    expect((await headOfDocs())?.deleted).toBe(false);
     await settle([a, b, c]);
     const settled = files(a.adapter);
     expect(Object.keys(settled).sort()).toEqual([copies(a)[0]!, 'docs/x.md', 'other.md'].sort());
     expect(settled[copies(a)[0]!]).toBe('from tablet\n');
     for (const d of [b, c]) expect(files(d.adapter)).toEqual(settled);
-    const docsId = await fileIdFor(a.ring.namingKey, 'docs');
-    const head = (await a.api.heads(a.vaultId, null)).heads.find((h) => equalBytes(h.fileId, docsId));
-    expect(head?.deleted).toBe(true);
+    expect((await headOfDocs())?.deleted).toBe(true);
   });
 });
 

@@ -56,6 +56,11 @@ function record(fileId: string, path: string, versionId: string, v: RemoteVersio
  * file was edited between the backup and its deletion): a known gap, which
  * loses no data but leaves the server a live head that devices where a
  * folder or a case variant holds the name do not hold.
+ *
+ * Even when it counts, the restore shows: devices that can hold the name
+ * write the file back, then a device that cannot re-deletes it for everyone
+ * and syncs a conflict copy of its content. Nothing is lost, but the file
+ * comes back, goes away and reappears as a conflict copy.
  */
 export function deletionLostByServer(rec: FileRecord | undefined, v: RemoteVersion): boolean {
   return !!rec && rec.deleted && rec.versionId === null && rec.deletedVersionId !== undefined && rec.deletedVersionId === toHex(v.versionId);
