@@ -3,6 +3,7 @@
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { afterAll, expect, inject, it } from 'vitest';
 import { ApiClient } from '../../src/api/client';
 import { Net } from '../helpers/net';
@@ -69,6 +70,46 @@ it('forgets a WebSocket once it has closed', async () => {
     const end = Date.now() + 5000;
     while (net.openSockets > 0 && Date.now() < end) await new Promise((r) => setTimeout(r, 20));
     expect(net.openSockets).toBe(0);
+  } finally {
+    await srv.stop();
+  }
+}, 30_000);
+
+// A hot backup taken while the server's own maintenance pass runs carries
+// that pass's lease row (ten minutes, far longer than a seed). Writing the
+// row into the copy stands in for catching a pass: which copy catches one
+// depends on timing, which is what made nightly seeds 63017 and 60251 fail.
+function holdLeaseIn(copy: string) {
+  const db = new DatabaseSync(join(copy, 'meta.db'));
+  try {
+    db.prepare('INSERT OR REPLACE INTO job_leases (name, holder, expires_at) VALUES (?, ?, ?)')
+      .run('maintenance', 'a pass that is not running', Date.now() + 10 * 60_000);
+  } finally {
+    db.close();
+  }
+}
+
+it('runs maintenance on a restored hot copy taken while a pass held the lease', async () => {
+  const srv = await startServer(inject('obsyncBin'));
+  try {
+    const hot = await srv.hotSnapshot();
+    holdLeaseIn(hot);
+    await srv.restore(hot);
+    expect(await srv.maintenance(new Date())).toMatch(/^maintenance as of /);
+  } finally {
+    await srv.stop();
+  }
+}, 30_000);
+
+it('runs maintenance on a restored cold backup of a restored hot copy', async () => {
+  const srv = await startServer(inject('obsyncBin'));
+  try {
+    const hot = await srv.hotSnapshot();
+    holdLeaseIn(hot);
+    await srv.restore(hot);
+    const cold = await srv.snapshot();
+    await srv.restore(cold);
+    expect(await srv.maintenance(new Date())).toMatch(/^maintenance as of /);
   } finally {
     await srv.stop();
   }
