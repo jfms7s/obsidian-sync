@@ -6,6 +6,9 @@ import (
 	"errors"
 	"testing"
 
+	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
+
 	"github.com/jfms7s/obsidian-sync/server/internal/apperr"
 	"github.com/jfms7s/obsidian-sync/server/internal/auth"
 	obsyncv1 "github.com/jfms7s/obsidian-sync/server/internal/gen/obsync/v1"
@@ -125,6 +128,8 @@ func TestKeyBundleValidation(t *testing.T) {
 		"no lanes":            func(b *obsyncv1.KeyBundle) { b.PassParams.Parallelism = 0 },
 		"too many lanes":      func(b *obsyncv1.KeyBundle) { b.PassParams.Parallelism = vaultsvc.MaxArgon2Parallelism + 1 },
 		"no pass wrap":        func(b *obsyncv1.KeyBundle) { b.PassWrapped = nil },
+		"huge pass wrap":      func(b *obsyncv1.KeyBundle) { b.PassWrapped = make([]byte, 4097) },
+		"no recovery wrap":    func(b *obsyncv1.KeyBundle) { b.RecoveryWrapped = nil },
 		"huge recovery wrap":  func(b *obsyncv1.KeyBundle) { b.RecoveryWrapped = make([]byte, 4097) },
 	} {
 		b := bundle(1)
@@ -137,6 +142,75 @@ func TestKeyBundleValidation(t *testing.T) {
 	edge.PassParams = &obsyncv1.Argon2Params{MemoryKib: vaultsvc.MinArgon2MemoryKib, Iterations: 1, Parallelism: 1}
 	if err := f.svc.PutKeyBundle(ctx, f.user.ID, edge); err != nil {
 		t.Fatalf("the floor itself is allowed: %v", err)
+	}
+
+	// Every bound itself is allowed. Each case replaces the stored bundle,
+	// so it carries the account password.
+	for name, mutate := range map[string]func(*obsyncv1.KeyBundle){
+		"shortest salt":          func(b *obsyncv1.KeyBundle) { b.PassSalt = make([]byte, 16) },
+		"longest salt":           func(b *obsyncv1.KeyBundle) { b.PassSalt = make([]byte, 64) },
+		"most memory":            func(b *obsyncv1.KeyBundle) { b.PassParams.MemoryKib = vaultsvc.MaxArgon2MemoryKib },
+		"most iterations":        func(b *obsyncv1.KeyBundle) { b.PassParams.Iterations = vaultsvc.MaxArgon2Iterations },
+		"most lanes":             func(b *obsyncv1.KeyBundle) { b.PassParams.Parallelism = vaultsvc.MaxArgon2Parallelism },
+		"largest pass wrap":      func(b *obsyncv1.KeyBundle) { b.PassWrapped = make([]byte, 4096) },
+		"largest recovery wrap":  func(b *obsyncv1.KeyBundle) { b.RecoveryWrapped = make([]byte, 4096) },
+		"one-byte pass wrap":     func(b *obsyncv1.KeyBundle) { b.PassWrapped = []byte{1} },
+		"one-byte recovery wrap": func(b *obsyncv1.KeyBundle) { b.RecoveryWrapped = []byte{1} },
+	} {
+		b := bundle(1)
+		mutate(b)
+		b.CurrentPassword = "right"
+		if err := f.svc.PutKeyBundle(ctx, f.user.ID, b); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// The identical-retry check compares the stored bundle field for field when
+// its bytes differ from the incoming encoding (here an unknown field the
+// reader drops): an identical retry still needs no password.
+func TestKeyBundleRetryMatchesStoredFields(t *testing.T) {
+	f := newFixture(t)
+	b := bundle(1)
+	data, err := proto.Marshal(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data = protowire.AppendTag(data, 1000, protowire.VarintType)
+	data = protowire.AppendVarint(data, 1)
+	if err := f.st.PutKeyBundle(ctx, f.user.ID, store.KeyBundle{PublicEncKey: b.PublicEncKey, PublicSignKey: b.PublicSignKey, Bundle: data}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.svc.PutKeyBundle(ctx, f.user.ID, bundle(1)); err != nil || f.pw.checks != 0 {
+		t.Fatalf("identical retry: err %v, %d password checks", err, f.pw.checks)
+	}
+}
+
+// A stored bundle that does not decode is never taken for the incoming one:
+// replacing it needs the account password, as any replacement does.
+func TestUndecodableStoredKeyBundle(t *testing.T) {
+	f := newFixture(t)
+	b := bundle(1)
+	data, err := proto.Marshal(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data = protowire.AppendTag(data, 1000, protowire.BytesType) // a length-delimited field cut off before its length
+	if err := f.st.PutKeyBundle(ctx, f.user.ID, store.KeyBundle{PublicEncKey: b.PublicEncKey, PublicSignKey: b.PublicSignKey, Bundle: data}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.KeyBundle(ctx, f.user.ID); err == nil || apperr.CodeOf(err) != apperr.Internal {
+		t.Fatalf("reading it: err = %v, want an internal error", err)
+	}
+	if err := f.svc.PutKeyBundle(ctx, f.user.ID, bundle(1)); apperr.CodeOf(err) != apperr.WrongPassword {
+		t.Fatalf("upload without password: err = %v, want WRONG_PASSWORD", err)
+	}
+	b.CurrentPassword = "right"
+	if err := f.svc.PutKeyBundle(ctx, f.user.ID, b); err != nil {
+		t.Fatalf("upload with the password: %v", err)
+	}
+	if got, err := f.svc.KeyBundle(ctx, f.user.ID); err != nil || !bytes.Equal(got.PassWrapped, b.PassWrapped) {
+		t.Fatalf("after replacing: %v, err %v", got, err)
 	}
 }
 
@@ -178,6 +252,18 @@ func TestCreateVault(t *testing.T) {
 		mutate(&nv)
 		if _, err := f.svc.CreateVault(ctx, f.user.ID, nv); apperr.CodeOf(err) != apperr.Invalid {
 			t.Errorf("%s: err = %v, want INVALID", name, err)
+		}
+	}
+
+	// The bounds themselves are allowed.
+	for name, mutate := range map[string]func(*vaultsvc.NewVault){
+		"longest name":   func(n *vaultsvc.NewVault) { n.EncName = make([]byte, 1024) },
+		"largest sealed": func(n *vaultsvc.NewVault) { n.Keys[0].SealedKey = make([]byte, 1024) },
+	} {
+		nv := newVault(ids.New())
+		mutate(&nv)
+		if _, err := f.svc.CreateVault(ctx, f.user.ID, nv); err != nil {
+			t.Errorf("%s: %v", name, err)
 		}
 	}
 }

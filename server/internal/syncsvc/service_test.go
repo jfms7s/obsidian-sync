@@ -25,6 +25,7 @@ var ctx = context.Background()
 
 type fixture struct {
 	svc     *syncsvc.Service
+	limits  syncsvc.Limits
 	st      *store.Store
 	bus     *bus.Memory
 	blobDir string
@@ -44,8 +45,9 @@ func newFixture(t *testing.T) *fixture {
 	user := storetest.SeedUser(t, st, "alice")
 	vault := storetest.SeedVault(t, st, user.ID)
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	svc := syncsvc.New(st, vaultsvc.New(st, nil), blobs, b, syncsvc.Limits{MaxFileSizeBytes: 64 << 20}, log)
-	return &fixture{svc: svc, st: st, bus: b, blobDir: dir, user: user, vault: vault}
+	limits := syncsvc.Limits{MaxFileSizeBytes: 64 << 20}
+	svc := syncsvc.New(st, vaultsvc.New(st, nil), blobs, b, limits, log)
+	return &fixture{svc: svc, limits: limits, st: st, bus: b, blobDir: dir, user: user, vault: vault}
 }
 
 func (f *fixture) put(t *testing.T, id []byte, data string) {
@@ -159,6 +161,18 @@ func TestPutChunkLimits(t *testing.T) {
 	err := f.svc.PutChunk(ctx, f.user.ID, f.vault.ID, storetest.ChunkID(1), bytes.NewReader(nil), syncsvc.MaxChunkCipherBytes+1)
 	if apperr.CodeOf(err) != apperr.TooLarge {
 		t.Fatalf("oversized err = %v", err)
+	}
+	// A chunk of exactly the maximum is the largest the plugin sends.
+	largest := bytes.Repeat([]byte{7}, syncsvc.MaxChunkCipherBytes)
+	if err := f.svc.PutChunk(ctx, f.user.ID, f.vault.ID, storetest.ChunkID(2), bytes.NewReader(largest), int64(len(largest))); err != nil {
+		t.Fatalf("chunk of exactly %d bytes: %v", syncsvc.MaxChunkCipherBytes, err)
+	}
+	err = f.svc.PutChunk(ctx, f.user.ID, f.vault.ID, storetest.ChunkID(3), bytes.NewReader(nil), 0)
+	if apperr.CodeOf(err) != apperr.Invalid {
+		t.Fatalf("empty chunk err = %v", err)
+	}
+	if exists, _ := f.svc.ChunksExist(ctx, f.user.ID, f.vault.ID, [][]byte{storetest.ChunkID(3)}); exists[0] {
+		t.Fatal("empty chunk was recorded")
 	}
 	err = f.svc.PutChunk(ctx, f.user.ID, f.vault.ID, []byte("short"), bytes.NewReader([]byte("x")), 1)
 	if apperr.CodeOf(err) != apperr.Invalid {
@@ -280,6 +294,94 @@ func TestCommitBatchSize(t *testing.T) {
 	batch := make([]store.Version, syncsvc.MaxCommitsPerRequest+1)
 	if _, _, err := f.svc.Commit(ctx, f.user.ID, "d", f.vault.ID, batch); apperr.CodeOf(err) != apperr.Invalid {
 		t.Fatalf("oversized batch err = %v", err)
+	}
+	// A batch of exactly the limit is accepted in full.
+	batch = batch[:syncsvc.MaxCommitsPerRequest]
+	for i := range batch {
+		batch[i] = version(0, nil)
+		batch[i].FileID = ids.Bytes(32)
+	}
+	results, vaultSeq, err := f.svc.Commit(ctx, f.user.ID, "d", f.vault.ID, batch)
+	if err != nil || len(results) != syncsvc.MaxCommitsPerRequest || vaultSeq != syncsvc.MaxCommitsPerRequest {
+		t.Fatalf("batch of exactly %d: %d results, vaultSeq %d, err %v", syncsvc.MaxCommitsPerRequest, len(results), vaultSeq, err)
+	}
+	for i, r := range results {
+		if r.Err != nil {
+			t.Fatalf("commit %d of a full batch: %v", i, r.Err)
+		}
+	}
+}
+
+func TestChunksExistBatchSize(t *testing.T) {
+	f := newFixture(t)
+	batch := make([][]byte, syncsvc.MaxChunkExistsBatch+1)
+	for i := range batch {
+		batch[i] = ids.Bytes(32)
+	}
+	if _, err := f.svc.ChunksExist(ctx, f.user.ID, f.vault.ID, nil); apperr.CodeOf(err) != apperr.Invalid {
+		t.Fatalf("empty batch err = %v", err)
+	}
+	if _, err := f.svc.ChunksExist(ctx, f.user.ID, f.vault.ID, batch); apperr.CodeOf(err) != apperr.Invalid {
+		t.Fatalf("oversized batch err = %v", err)
+	}
+	exists, err := f.svc.ChunksExist(ctx, f.user.ID, f.vault.ID, batch[:syncsvc.MaxChunkExistsBatch])
+	if err != nil || len(exists) != syncsvc.MaxChunkExistsBatch {
+		t.Fatalf("batch of exactly %d: %d answers, err %v", syncsvc.MaxChunkExistsBatch, len(exists), err)
+	}
+}
+
+// validateCommit's bounds hold at their exact values: a field at its limit
+// passes (on to the store), one past it is refused.
+func TestCommitFieldBounds(t *testing.T) {
+	f := newFixture(t)
+	maxFileSize := f.limits.MaxFileSizeBytes
+	maxChunks := int(maxFileSize/syncsvc.ChunkSize) + 1
+	head := version(0, nil)
+	head.FileID = ids.Bytes(32)
+	if results, _, err := f.svc.Commit(ctx, f.user.ID, "d", f.vault.ID, []store.Version{head}); err != nil || results[0].Err != nil {
+		t.Fatalf("seed commit: %+v, err %v", results, err)
+	}
+	chunks := func(n int) [][]byte {
+		out := make([][]byte, n)
+		for i := range out {
+			out[i] = storetest.ChunkID(byte(i + 1)) // none uploaded
+		}
+		return out
+	}
+	cases := []struct {
+		name   string
+		mutate func(*store.Version)
+		want   string // empty: accepted
+	}{
+		{"base of a version id's length", func(v *store.Version) { v.FileID, v.BaseVersionID = head.FileID, head.VersionID }, ""},
+		{"base of another length", func(v *store.Version) { v.BaseVersionID = ids.Bytes(8) }, "ERROR_CODE_INVALID"},
+		{"enc_meta at the limit", func(v *store.Version) { v.EncMeta = make([]byte, syncsvc.MaxEncMetaBytes) }, ""},
+		{"enc_meta past the limit", func(v *store.Version) { v.EncMeta = make([]byte, syncsvc.MaxEncMetaBytes+1) }, "ERROR_CODE_INVALID"},
+		{"size at the limit", func(v *store.Version) { v.Size = maxFileSize }, ""},
+		{"size past the limit", func(v *store.Version) { v.Size = maxFileSize + 1 }, "ERROR_CODE_TOO_LARGE"},
+		// The chunks are not on the server, so a commit that passes
+		// validation comes back MISSING_CHUNK from the store.
+		{"most chunks", func(v *store.Version) { v.ChunkIDs = chunks(maxChunks) }, "ERROR_CODE_MISSING_CHUNK"},
+		{"one chunk too many", func(v *store.Version) { v.ChunkIDs = chunks(maxChunks + 1) }, "ERROR_CODE_INVALID"},
+	}
+	commits := make([]store.Version, len(cases))
+	for i, tc := range cases {
+		commits[i] = version(0, nil)
+		commits[i].FileID = ids.Bytes(32)
+		tc.mutate(&commits[i])
+	}
+	results, _, err := f.svc.Commit(ctx, f.user.ID, "d", f.vault.ID, commits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, tc := range cases {
+		got := ""
+		if results[i].Err != nil {
+			got = results[i].Err.Code.String()
+		}
+		if got != tc.want {
+			t.Errorf("%s: code %q (%v), want %q", tc.name, got, results[i].Err, tc.want)
+		}
 	}
 }
 
