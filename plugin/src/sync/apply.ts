@@ -329,6 +329,15 @@ async function tryApply(
           if (copy === null) return false;
           ctx.emit({ type: 'notice', code: 'CASE_COLLISION', persistent: false, path, conflictPath: copy, message: `${path} differs only in letter case from ${st.path}; this device saved it as ${copy}` });
         }
+        if (deletionLostByServer(rec)) {
+          // As for a folder above: the file cannot come back here and its
+          // content is in the copy now, so its name is deleted again. Left
+          // shadowed, it would stay live on the server, and every device that
+          // deleted it shadows it too, so none would ever delete it.
+          await state.recordSynced(record(fileId, path, versionId, v, contentHash, -1), null);
+          await state.markDirty(path);
+          return true;
+        }
         await state.recordSynced(record(fileId, path, versionId, v, contentHash, -1, { shadowed: true, shadowedBy: 'case' }), null);
         ctx.onShadowed?.();
         return true;
