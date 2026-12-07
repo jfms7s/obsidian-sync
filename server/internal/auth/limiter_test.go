@@ -2,6 +2,7 @@ package auth_test
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -64,9 +65,15 @@ func TestNewLoginLimiterRejectsBadSettings(t *testing.T) {
 		refill time.Duration
 	}{{"zero refill", 5, 0}, {"negative refill", 5, -time.Second}, {"zero burst", 0, time.Minute}} {
 		t.Run(tc.name, func(t *testing.T) {
+			// The panic must be the limiter's own, not one from the bucket
+			// store underneath it.
 			defer func() {
-				if recover() == nil {
+				r := recover()
+				if r == nil {
 					t.Fatal("no panic")
+				}
+				if msg, _ := r.(string); !strings.HasPrefix(msg, "auth: NewLoginLimiter") {
+					t.Fatalf("panic = %v, want NewLoginLimiter's own", r)
 				}
 			}()
 			auth.NewLoginLimiter(tc.burst, tc.refill, time.Now)

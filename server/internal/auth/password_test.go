@@ -1,6 +1,7 @@
 package auth_test
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -90,6 +91,35 @@ func TestVerifyPasswordRejectsMalformedHashes(t *testing.T) {
 			}()
 			if ok, err := auth.VerifyPassword("x", h); err == nil || ok {
 				t.Fatalf("ok=%v err=%v, want an error", ok, err)
+			}
+		})
+	}
+}
+
+// The iteration count is bounded at 1 to 10, both ends included, on hashing
+// and on reading a stored hash back.
+func TestIterationBounds(t *testing.T) {
+	for _, tc := range []struct {
+		iterations uint32
+		ok         bool
+	}{{0, false}, {1, true}, {10, true}, {11, false}} {
+		t.Run(fmt.Sprint(tc.iterations), func(t *testing.T) {
+			p := auth.FastParams
+			p.Iterations = tc.iterations
+			h, err := auth.HashPassword("x", p)
+			if (err == nil) != tc.ok {
+				t.Fatalf("HashPassword err = %v, want ok %v", err, tc.ok)
+			}
+			// A stored hash carrying the same count, built by hand so the
+			// out-of-range ones exist too.
+			stored := fmt.Sprintf("$argon2id$v=19$m=1024,t=%d,p=1$c2FsdHNhbHRzYWx0c2FsdA$a2V5a2V5a2V5a2V5a2V5a2V5a2V5a2V5a2V5a2V5a2U", tc.iterations)
+			if _, err := auth.VerifyPassword("x", stored); (err == nil) != tc.ok {
+				t.Fatalf("VerifyPassword(t=%d) err = %v, want ok %v", tc.iterations, err, tc.ok)
+			}
+			if tc.ok {
+				if ok, err := auth.VerifyPassword("x", h); err != nil || !ok {
+					t.Fatalf("own hash: ok=%v err=%v", ok, err)
+				}
 			}
 		})
 	}

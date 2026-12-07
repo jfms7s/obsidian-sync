@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -13,6 +15,7 @@ import (
 	"github.com/jfms7s/obsidian-sync/server/internal/apperr"
 	"github.com/jfms7s/obsidian-sync/server/internal/auth"
 	"github.com/jfms7s/obsidian-sync/server/internal/ids"
+	"github.com/jfms7s/obsidian-sync/server/internal/metrics"
 	"github.com/jfms7s/obsidian-sync/server/internal/store"
 	"github.com/jfms7s/obsidian-sync/server/internal/store/storetest"
 )
@@ -107,6 +110,84 @@ func TestAuthenticateRefreshesLastSeenAtMostOncePerMinute(t *testing.T) {
 	if d, _ := st.DeviceByTokenHash(ctx, auth.HashToken(res.Token)); d.LastSeenAtMs != clk.Now().UnixMilli() {
 		t.Fatalf("not touched: %d", d.LastSeenAtMs)
 	}
+}
+
+// The last-seen time is written only once more than a minute has passed: a
+// device seen exactly a minute ago is not touched, one seen a millisecond
+// earlier is.
+func TestAuthenticateTouchesOnlyAfterMoreThanAMinute(t *testing.T) {
+	svc, st, clk := newService(t)
+	res, err := svc.Login(ctx, auth.LoginRequest{Username: "alice", Password: "correct horse"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lastSeen := func() int64 {
+		t.Helper()
+		d, err := st.DeviceByTokenHash(ctx, auth.HashToken(res.Token))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d.LastSeenAtMs
+	}
+	start := lastSeen()
+
+	clk.Advance(time.Minute)
+	if _, err := svc.Authenticate(ctx, res.Token); err != nil {
+		t.Fatal(err)
+	}
+	if got := lastSeen(); got != start {
+		t.Fatalf("touched at exactly a minute: last seen %d, want %d", got, start)
+	}
+	clk.Advance(time.Millisecond)
+	if _, err := svc.Authenticate(ctx, res.Token); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := lastSeen(), clk.Now().UnixMilli(); got != want {
+		t.Fatalf("not touched a minute and a millisecond later: last seen %d, want %d", got, want)
+	}
+}
+
+// Login counts each attempt under its result.
+func TestLoginRecordsMetrics(t *testing.T) {
+	st, clk := storetest.New(t)
+	seedAlice(t, st, mustHash(t, "correct horse"))
+	m := metrics.NewObsync("test", func(context.Context) (metrics.Stats, error) { return metrics.Stats{}, nil })
+	svc := newServiceWith(t, st, auth.Options{Params: auth.FastParams, Now: clk.Now, Metrics: m,
+		Limiter: auth.NewLoginLimiter(2, time.Minute, clk.Now)})
+
+	if _, err := svc.Login(ctx, auth.LoginRequest{Username: "alice", Password: "correct horse"}); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if _, err := svc.Login(ctx, auth.LoginRequest{Username: "alice", Password: "nope"}); !errors.Is(err, auth.ErrInvalidCredentials) {
+			t.Fatalf("wrong password err = %v", err)
+		}
+	}
+	if _, err := svc.Login(ctx, auth.LoginRequest{Username: "alice", Password: "nope"}); !errors.Is(err, auth.ErrRateLimited) {
+		t.Fatalf("third wrong password err = %v, want rate limited", err)
+	}
+
+	body := scrapeMetrics(t, m)
+	for _, want := range []string{
+		`obsync_logins_total{result="ok"} 1`,
+		`obsync_logins_total{result="failed"} 2`,
+		`obsync_logins_total{result="locked"} 1`,
+		`obsync_rate_limited_total{limiter="login"} 1`,
+	} {
+		if !strings.Contains(body, want+"\n") {
+			t.Errorf("metrics lack %q:\n%s", want, body)
+		}
+	}
+}
+
+func scrapeMetrics(t *testing.T, m *metrics.Obsync) string {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	m.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("scrape status %d", rec.Code)
+	}
+	return rec.Body.String()
 }
 
 // slowVerify wraps auth.VerifyPassword, counting calls and tracking how many
@@ -258,6 +339,22 @@ func TestOverlongPasswordIsInvalid(t *testing.T) {
 	}
 	if _, err := svc.Login(ctx, auth.LoginRequest{Username: "alice", Password: "correct horse"}); err != nil {
 		t.Fatalf("1024-byte limit broke a normal login: %v", err)
+	}
+}
+
+// A password of exactly the 1,024-byte limit is checked like any other, at
+// login and when an authenticated user re-enters it.
+func TestPasswordAtTheByteLimitIsAccepted(t *testing.T) {
+	long := strings.Repeat("a", 1024)
+	st, clk := storetest.New(t)
+	seedAlice(t, st, mustHash(t, long))
+	svc := newServiceWith(t, st, auth.Options{Params: auth.FastParams, Now: clk.Now})
+
+	if _, err := svc.Login(ctx, auth.LoginRequest{Username: "alice", Password: long}); err != nil {
+		t.Fatalf("login with a 1024-byte password: %v", err)
+	}
+	if err := svc.VerifyUserPassword(ctx, aliceID(t, st), long); err != nil {
+		t.Fatalf("verify a 1024-byte password: %v", err)
 	}
 }
 
