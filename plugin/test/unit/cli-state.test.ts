@@ -61,6 +61,18 @@ describe('PersistentState', () => {
     await b.close();
   });
 
+  it('reloads the version a deletion removed', async () => {
+    const dir = await stateDir();
+    const a = await PersistentState.open(dir);
+    const tombstone = { fileId: 'bb', path: 'b.md', versionId: '02', deleted: true, deletedVersionId: '01', contentHash: null, size: 0, localMtime: -1, hasBase: false, seq: 3 };
+    await a.state.recordSynced(tombstone, null);
+    await a.save();
+    await a.close();
+    const b = await PersistentState.open(dir);
+    expect(await b.state.getFile('bb')).toEqual(tombstone);
+    await b.close();
+  });
+
   it('keeps the directory and the file private, and leaves no temporary file', async () => {
     const dir = await stateDir();
     const s = await PersistentState.open(dir);

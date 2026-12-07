@@ -4,7 +4,7 @@ import { decryptMeta, fileIdFor, type FileMeta } from '../crypto/objects';
 import { CryptoError } from '../crypto/primitives';
 import { mergeJsonSettings } from '../merge/json-merge';
 import { merge3 } from '../merge/merge3';
-import type { FileRecord, PendingCommit } from '../state/store';
+import { deletedVersionOf, type FileRecord, type PendingCommit } from '../state/store';
 import { equalBytes, fromHex, toHex, utf8 } from '../util/bytes';
 import { caseFold } from '../util/path';
 import { expectFor, isCoarseMtime, type FileStat } from '../vault/adapter';
@@ -35,19 +35,35 @@ export function alreadyApplied(rec: FileRecord | undefined, versionId: string, c
 
 function record(fileId: string, path: string, versionId: string, v: RemoteVersion, contentHash: string | null, localMtime: number, extra: Partial<FileRecord> = {}): FileRecord {
   return {
-    fileId, path, versionId, deleted: v.deleted, contentHash: v.deleted ? null : contentHash, size: v.deleted ? 0 : v.size,
-    localMtime, hasBase: false, seq: v.seq, ...extra,
+    fileId, path, versionId, deleted: v.deleted, ...deletedVersionOf(v.deleted, toHex(v.baseVersionId)),
+    contentHash: v.deleted ? null : contentHash, size: v.deleted ? 0 : v.size, localMtime, hasBase: false, seq: v.seq, ...extra,
   };
 }
 
 /**
- * Whether this device knew the file as deleted before the server lost
- * history (a restore from a backup): the rollback keeps a record's deletion
- * but forgets its version (LocalState.forgetSyncedVersions), and the server
- * may have the file live again.
+ * Whether v is the very version this device deleted, back live because the
+ * server lost the deletion (a restore from a backup): the rollback keeps a
+ * record's deletion, and the version it removed, but forgets its own
+ * version (LocalState.forgetSyncedVersions).
+ *
+ * Only that exact version counts. A tombstone whose file was made and
+ * deleted entirely after the backup outlives the restore too, and a file of
+ * that name made again later is a new version nobody deleted.
+ *
+ * Records without deletedVersionId (written by earlier plugin versions)
+ * never count: such a file is then shadowed or applied as any other, which
+ * deletes nothing. So is a restored head older than the deleted version (the
+ * file was edited between the backup and its deletion): a known gap, which
+ * loses no data but leaves the server a live head that devices where a
+ * folder or a case variant holds the name do not hold.
+ *
+ * Even when it counts, the restore shows: devices that can hold the name
+ * write the file back, then a device that cannot re-deletes it for everyone
+ * and syncs a conflict copy of its content. Nothing is lost, but the file
+ * comes back, goes away and reappears as a conflict copy.
  */
-function deletionLostByServer(rec: FileRecord | undefined): boolean {
-  return !!rec && rec.deleted && rec.versionId === null;
+export function deletionLostByServer(rec: FileRecord | undefined, v: RemoteVersion): boolean {
+  return !!rec && rec.deleted && rec.versionId === null && rec.deletedVersionId !== undefined && rec.deletedVersionId === toHex(v.versionId);
 }
 
 /** A free conflict-copy name for path, stamped with device and this device's local time now. */
@@ -146,7 +162,7 @@ async function applyOne(ctx: SyncContext, v: RemoteVersion, fileId: string, pref
   const landed = pending && pending.versionId === toHex(v.baseVersionId) ? pending : undefined;
   const rec: FileRecord | undefined = landed
     ? {
-      fileId, path: landed.path, versionId: landed.versionId, deleted: landed.deleted, contentHash: landed.contentHash,
+      fileId, path: landed.path, versionId: landed.versionId, deleted: landed.deleted, ...deletedVersionOf(landed.deleted, landed.baseVersionId), contentHash: landed.contentHash,
       size: landed.size, localMtime: -1, hasBase: landed.text !== null, seq: 0,
     }
     : stored;
@@ -215,7 +231,7 @@ async function adoptLanded(ctx: SyncContext, p: PendingCommit, v: RemoteVersion)
   const matches = p.deleted ? local === null : localHash === p.contentHash;
   await ctx.state.recordSynced(
     {
-      fileId: p.fileId, path: p.path, versionId: p.versionId, deleted: p.deleted, contentHash: p.contentHash, size: p.size,
+      fileId: p.fileId, path: p.path, versionId: p.versionId, deleted: p.deleted, ...deletedVersionOf(p.deleted, p.baseVersionId), contentHash: p.contentHash, size: p.size,
       localMtime: matches && local ? local.stat.mtime : -1, ...(matches && local ? { localCheckedAt: local.readAt } : {}), hasBase: false, seq: v.seq,
     },
     p.text,
@@ -273,11 +289,12 @@ async function tryApply(
         if (copy === null) return false;
         ctx.emit({ type: 'notice', code: 'PATH_COLLISION', persistent: false, path, conflictPath: copy, message: `${path} is a folder on this device; the file was saved as ${copy}` });
       }
-      if (deletionLostByServer(rec)) {
+      if (deletionLostByServer(rec, v)) {
         // The file cannot come back here, and its content is beside the
         // folder now: its name is deleted again, as when the file was first
         // moved aside, rather than kept live on the server where no device
-        // can hold it.
+        // can hold it. The new deletion is built on v, so it records v as
+        // the version it removed and a further restore is caught too.
         await state.recordSynced(record(fileId, path, versionId, v, contentHash, -1), null);
         await state.markDirty(path);
         return true;
@@ -328,6 +345,15 @@ async function tryApply(
           const copy = await saveBeside(ctx, meta, contentHash!, await remote());
           if (copy === null) return false;
           ctx.emit({ type: 'notice', code: 'CASE_COLLISION', persistent: false, path, conflictPath: copy, message: `${path} differs only in letter case from ${st.path}; this device saved it as ${copy}` });
+        }
+        if (deletionLostByServer(rec, v)) {
+          // As for a folder above: the file cannot come back here and its
+          // content is in the copy now, so its name is deleted again. Left
+          // shadowed, it would stay live on the server, and every device that
+          // deleted it shadows it too, so none would ever delete it.
+          await state.recordSynced(record(fileId, path, versionId, v, contentHash, -1), null);
+          await state.markDirty(path);
+          return true;
         }
         await state.recordSynced(record(fileId, path, versionId, v, contentHash, -1, { shadowed: true, shadowedBy: 'case' }), null);
         ctx.onShadowed?.();

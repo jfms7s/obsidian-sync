@@ -454,3 +454,53 @@ describe('newestPerFile', () => {
     expect(newestPerFile([v(1, 1), v(2, 2), v(1, 3), v(3, 4), v(4, 5, true)]).map((x) => x.seq)).toEqual([5, 2, 3, 4]);
   });
 });
+
+describe('the version a deletion removed', () => {
+  const recOf = async (d: Device, path: string) => (await d.state.filesByPath(path))[0];
+  const push = async (d: Device, path: string) => {
+    await d.state.markDirty(path);
+    await pushRound(d.ctx, new PushMemory());
+  };
+
+  it('is recorded from an incoming deletion, and dropped when the file is made again', async () => {
+    const d = await device();
+    const v1 = toHex(await remoteCommit(d, 'a.md', text('one\n')));
+    await pull(d.ctx);
+    await remoteCommit(d, 'a.md', null);
+    await pull(d.ctx);
+    expect(await recOf(d, 'a.md')).toMatchObject({ deleted: true, deletedVersionId: v1 });
+    await remoteCommit(d, 'a.md', text('again\n'));
+    await pull(d.ctx);
+    expect(await recOf(d, 'a.md')).toMatchObject({ deleted: false });
+    expect(await recOf(d, 'a.md')).not.toHaveProperty('deletedVersionId');
+  });
+
+  it('is recorded when this device commits a deletion, and dropped when it makes the file again', async () => {
+    const d = await device();
+    await d.adapter.write('a.md', text('one\n'));
+    await push(d, 'a.md');
+    const v1 = (await recOf(d, 'a.md'))!.versionId;
+    await d.adapter.remove('a.md');
+    await push(d, 'a.md');
+    expect(await recOf(d, 'a.md')).toMatchObject({ deleted: true, deletedVersionId: v1 });
+    await d.adapter.write('a.md', text('again\n'));
+    await push(d, 'a.md');
+    expect(await recOf(d, 'a.md')).toMatchObject({ deleted: false });
+    expect(await recOf(d, 'a.md')).not.toHaveProperty('deletedVersionId');
+  });
+
+  it('is recorded when this device adopts its own deletion whose response was lost', async () => {
+    const d = await device();
+    await d.adapter.write('a.md', text('one\n'));
+    await push(d, 'a.md');
+    const v1 = (await recOf(d, 'a.md'))!.versionId;
+    await d.adapter.remove('a.md');
+    const lost = d.net.loseNextResponse('POST', '/commit');
+    await push(d, 'a.md').catch(() => undefined);
+    expect(lost.fired).toBe(true);
+    expect(await d.state.allPending()).toHaveLength(1);
+    await pull(d.ctx); // the deletion comes back as this device's own landed commit
+    expect(await d.state.allPending()).toEqual([]);
+    expect(await recOf(d, 'a.md')).toMatchObject({ deleted: true, deletedVersionId: v1 });
+  });
+});

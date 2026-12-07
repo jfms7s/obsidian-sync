@@ -22,6 +22,14 @@ export interface FileRecord {
   /** The last version this device applied or committed (a tombstone if deleted); null = not known. */
   versionId: string | null;
   deleted: boolean;
+  /**
+   * Only while deleted: the version the deletion removed (the tombstone's
+   * base, hex). Kept when a server rollback forgets versionId, so a restored
+   * server bringing back exactly that version is known as a deletion it lost
+   * (sync/apply.ts). Absent when the base is not known, and in records from
+   * before it was kept.
+   */
+  deletedVersionId?: string;
   /** Hex SHA-256 of the synced content; null when deleted or not known. */
   contentHash: string | null;
   size: number;
@@ -46,6 +54,15 @@ export interface FileRecord {
   tooLarge?: boolean;
   /** The server seq of versionId (0 = not known); heads never move below it, which reveals a server rollback. */
   seq: number;
+}
+
+/**
+ * The deletedVersionId of a record for a version committed on top of base
+ * (hex; '' for a create): set for a deletion with a known base, absent
+ * otherwise, so a record that is live again drops it.
+ */
+export function deletedVersionOf(deleted: boolean, base: string): Pick<FileRecord, 'deletedVersionId'> {
+  return deleted && base !== '' ? { deletedVersionId: base } : {};
 }
 
 /** The version this device's cursor points at, checked on the next pull to notice a rolled-back server. */
@@ -415,7 +432,8 @@ export class LocalState {
   /**
    * Forgets every synced version while keeping paths: after the server lost
    * history (restored from a backup), every local file is compared with the
-   * server again instead of being trusted as synced.
+   * server again instead of being trusted as synced. A deletion keeps the
+   * version it removed (deletedVersionId).
    */
   async forgetSyncedVersions(): Promise<void> {
     await inTx(this.db, [FILES, BASES, PENDING, KV], 'readwrite', async (t) => {

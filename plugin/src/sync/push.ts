@@ -7,7 +7,7 @@ import type { CommitInput } from '../api/types';
 import { encryptChunk, encryptMeta, fileIdFor } from '../crypto/objects';
 import { epochKeys } from '../crypto/vaultkeys';
 import { CommitSchema } from '../gen/obsync/v1/obsync_pb';
-import type { DirtyEntry, PendingCommit } from '../state/store';
+import { deletedVersionOf, type DirtyEntry, type PendingCommit } from '../state/store';
 import { fromHex, toHex } from '../util/bytes';
 import { InvalidPathError, normalizePath } from '../util/path';
 import { mapConcurrently } from '../util/pool';
@@ -396,7 +396,8 @@ export async function pushRound(ctx: SyncContext, mem: PushMemory): Promise<Push
         result.committed++;
         mem.missingChunk.delete(p.fileId);
         await ctx.state.recordSynced(
-          { fileId: p.fileId, path: p.path, versionId: p.versionId, deleted: p.deleted, contentHash: p.contentHash, size: p.size, localMtime: op.matchesLocal ? op.statMtime : -1, hasBase: false, seq: r.seq,
+          { fileId: p.fileId, path: p.path, versionId: p.versionId, deleted: p.deleted, ...deletedVersionOf(p.deleted, p.baseVersionId), contentHash: p.contentHash, size: p.size,
+            localMtime: op.matchesLocal ? op.statMtime : -1, hasBase: false, seq: r.seq,
             ...(op.matchesLocal && op.statMtime !== -1 ? { localCheckedAt: op.readAt } : {}) },
           p.text,
           true,
