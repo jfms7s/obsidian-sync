@@ -24,6 +24,7 @@ import (
 	"github.com/jfms7s/obsidian-sync/server/internal/config"
 	obsyncv1 "github.com/jfms7s/obsidian-sync/server/internal/gen/obsync/v1"
 	"github.com/jfms7s/obsidian-sync/server/internal/ids"
+	"github.com/jfms7s/obsidian-sync/server/internal/jobs"
 )
 
 // TestEndToEnd drives a real server over TCP: an admin creates a user, a
@@ -299,6 +300,38 @@ func TestStaleBlobTempFilesSweptByJobsNotBuild(t *testing.T) {
 	}
 	if _, err := os.Stat(stale); !os.IsNotExist(err) {
 		t.Fatalf("stale temp file survived maintenance (err=%v)", err)
+	}
+}
+
+// The server's maintenance runner claims the daily blob sweep (and with it
+// the orphan sweep); a runner built from JobsConfig alone, as obsync admin
+// maintenance run builds one, leaves the day to the server.
+func TestOnlyTheServerRunnerClaimsTheDailyBlobSweep(t *testing.T) {
+	ctx := context.Background()
+	claimed := func(a *app.App) bool {
+		t.Helper()
+		free, err := a.Store.ClaimJobRun(ctx, "blob_sweep", time.Now(), 24*time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return !free
+	}
+
+	served := buildApp(t, t.TempDir())
+	if err := served.Jobs.RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !claimed(served) {
+		t.Fatal("the server's maintenance pass did not claim the daily blob sweep")
+	}
+
+	onDemand := buildApp(t, t.TempDir())
+	r := jobs.New(onDemand.Store, onDemand.Blobs, app.JobsConfig(config.Defaults()), time.Now, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if _, err := r.RunPass(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if claimed(onDemand) {
+		t.Fatal("a pass on demand claimed the server's daily blob sweep")
 	}
 }
 

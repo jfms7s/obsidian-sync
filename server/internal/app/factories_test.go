@@ -47,3 +47,20 @@ func TestOpenBus(t *testing.T) {
 		t.Fatal("cluster mode has no bus yet and must be an error")
 	}
 }
+
+// The server reclaims orphaned blobs, which the runner does only when it
+// knows the chunk blob key shape. JobsConfig is also what obsync admin
+// maintenance run uses, so it describes a one-off runner: only serve sets
+// LongRunning (TestOnlyTheServerRunnerClaimsTheDailyBlobSweep).
+func TestJobsConfigEnablesOrphanSweep(t *testing.T) {
+	jc := app.JobsConfig(config.Defaults())
+	if jc.ChunkBlobKey == nil {
+		t.Fatal("JobsConfig leaves ChunkBlobKey nil: orphaned blobs are never reclaimed")
+	}
+	if jc.ChunkBlobKey("test/abcd") {
+		t.Fatal("ChunkBlobKey accepts a key the upload path never writes")
+	}
+	if jc.LongRunning {
+		t.Fatal("JobsConfig sets LongRunning: obsync admin maintenance run would claim the server's daily sweep")
+	}
+}

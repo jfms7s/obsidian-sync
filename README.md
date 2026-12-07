@@ -93,7 +93,7 @@ Put a reverse proxy with TLS in front of it (the compose example's `Caddyfile` i
 | `admin user totp disable --username NAME` | Turns two-step sign-in off, for a user who lost the authenticator and the recovery codes. Signed-in devices stay signed in |
 | `admin device list --username NAME` | Lists the account's devices, when they were last seen and whether they are revoked |
 | `admin device revoke --username NAME (--id DEVICE_ID \| --all)` | Signs one device, or all of them, out for good |
-| `admin maintenance run [--as-of TIME]` | Runs one pass of history pruning, trash purge and chunk cleanup now, or as if the time were `TIME` (RFC 3339, e.g. `2027-01-31T00:00:00Z`). The server runs the same pass every `OBSYNC_JOBS_INTERVAL_MINUTES` under a lease; while its pass (or an export) runs, this one is refused and says until when the lease holds |
+| `admin maintenance run [--as-of TIME]` | Runs one pass of history pruning, trash purge and chunk cleanup now, or as if the time were `TIME` (RFC 3339, e.g. `2027-01-31T00:00:00Z`). The server runs the same pass every `OBSYNC_JOBS_INTERVAL_MINUTES` under a lease; while its pass (or an export) runs, this one is refused and says until when the lease holds. It also removes stale blob temp files, but leaves the daily sweep for orphaned blob files to the server (see [Orphaned blob files](#orphaned-blob-files)) |
 | `admin user delete --username NAME --yes` | Deletes the account with all its vaults and their history. Without `--yes` it only says what it would delete. It cannot be undone |
 | `admin export --out DIR [--copy] [--wait 2m]` | Writes a backup the server can start from, while the server runs (see [Backups](#backups)) |
 | `admin export --prune DIR --keep N` | Removes all but the newest `N` exports in `DIR` (only folders with a `MANIFEST.json`) |
@@ -107,11 +107,27 @@ Put a reverse proxy with TLS in front of it (the compose example's `Caddyfile` i
 - Only a local database (`file:`) can be exported; back up a `libsql://` database on its own server. Do not run `admin user delete` during an export (its chunks would show as missing).
 - An export holds the account data (password and token hashes, encrypted notes): copy it off the machine (`tar`, `rsync`, restic) to somewhere as private as the server.
 - To restore, stop the server, point `OBSYNC_DATA_DIR` (or the volume) at the export (and `OBSYNC_BLOB_FS_DIR` at its `blobs` folder if you set that variable), and start it. Devices notice the server went back in time and upload what they have that is newer.
+- To try a restore (a drill) next to the running server, also point `OBSYNC_BLOB_FS_DIR` at the export's `blobs` folder. If it still points at the live blob folder, the export's database names none of the chunks uploaded since the export. The drill server records those as orphaned (and logs `found blob files no chunk names` with their count), but deletes them only once a client has uploaded or committed a change through it since, and it has run for a day. So never connect a client to a drill that uses the live blob folder.
 
 ```bash
 obsync admin export --out /var/lib/obsync/export/$(date +%F)
 obsync admin export --prune /var/lib/obsync/export --keep 3
 ```
+
+#### Orphaned blob files
+
+A blob file that no chunk names takes space and nothing reads it. Such files are left when deleting a blob fails after its chunk was removed (chunk cleanup, `admin user delete`), or when the server stops between writing an upload's blob and recording its chunk. Once a day (per database, recorded in it, so restarts do not each sweep), the server's maintenance pass walks the blob directory, then (`admin maintenance run` never does this):
+
+- It considers only files last written more than `OBSYNC_GC_GRACE_HOURS` ago (at least one hour) whose name has the shape the server gives chunk blobs. Nothing else in the directory is touched.
+- It does nothing while the database has no chunks at all (that looks like the wrong database, not like every blob being orphaned), and logs a warning.
+- A file no chunk names is first only **recorded** as a candidate in the database (at most 10,000 at a time). The same server process deletes it in a later sweep only if all of these hold:
+  - that sweep is at least 24 hours, and at least `OBSYNC_GC_GRACE_HOURS`, after the one that recorded it;
+  - the process itself has run that long (by its monotonic clock, so setting the system clock forward does not hurry it);
+  - a client has uploaded or committed a change in this database since the file was recorded (downloading does not count), and since the process's first sweep: the latest such change must be later than the one that sweep saw, so a database copied from a host whose clock is ahead does not pass for one in use;
+  - no chunk names it when checked again right before the delete.
+
+  A candidate held back by the second or third rule stays recorded, and the sweep logs `held back deleting orphaned blobs` at INFO with the reason. A candidate another process recorded starts its wait over. So a process that runs for less than a day, or a database no client sends changes to (a restore drill, an idle server), never deletes one, and a server restarted more often than daily never reclaims them.
+- One sweep deletes at most 10,000 files. More than 100 deletes or found files, or reaching a cap, is logged as a warning; `obsync_maintenance_orphan_blobs_deleted_total` counts the deletes.
 
 ### Configuration
 
@@ -129,7 +145,7 @@ Settings come from environment variables (or a YAML file named by `OBSYNC_CONFIG
 | `OBSYNC_HISTORY_DAYS` | 30 | Days a replaced version is kept (0: no age limit) |
 | `OBSYNC_HISTORY_MAX_VERSIONS` | 0 | Versions kept per file (0: no limit) |
 | `OBSYNC_TRASH_DAYS` | 30 | Days a deleted file can be restored |
-| `OBSYNC_GC_GRACE_HOURS` | 24 | How old an unused chunk must be before it is removed |
+| `OBSYNC_GC_GRACE_HOURS` | 24 | How old an unused chunk must be before it is removed. A blob file no chunk names must be this old before it is even recorded as orphaned, and is removed at least this long, and at least a day, after that (see [Orphaned blob files](#orphaned-blob-files)) |
 | `OBSYNC_JOBS_INTERVAL_MINUTES` | 60 | How often history pruning and chunk cleanup run |
 | `OBSYNC_LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error` |
 | `OBSYNC_RATE_LIMIT_DEVICE_RPS`, `_BURST`, `OBSYNC_RATE_LIMIT_IP_RPS`, `_BURST` | 100 / 1000, 1 / 10 | Request limits per device and per address (0 turns one off) |
@@ -143,7 +159,7 @@ With `OBSYNC_METRICS_LISTEN` set, `GET /metrics` on that address returns Prometh
 - `obsync_build_info{version}`, `obsync_websocket_connections`, `obsync_go_goroutines`, `obsync_go_heap_inuse_bytes`
 - `obsync_commits_total{result}` (`ok`, `conflict`, `stale_epoch`, `missing_chunk`, `invalid`), `obsync_chunk_uploads_total`, `obsync_chunk_upload_bytes_total`, `obsync_chunk_downloads_total`, `obsync_quota_refusals_total`
 - `obsync_logins_total{result}` (`ok`, `failed`, `locked`), `obsync_rate_limited_total{limiter}` (`device`, `ip`, `bad_token`, `login`)
-- `obsync_maintenance_runs_total{result}` (`ok`, `failed`, `skipped_lease`), `obsync_maintenance_last_success_timestamp_seconds`, `obsync_maintenance_versions_pruned_total`, `obsync_maintenance_files_purged_total`, `obsync_maintenance_chunks_deleted_total`
+- `obsync_maintenance_runs_total{result}` (`ok`, `failed`, `skipped_lease`), `obsync_maintenance_last_success_timestamp_seconds`, `obsync_maintenance_versions_pruned_total`, `obsync_maintenance_files_purged_total`, `obsync_maintenance_chunks_deleted_total`, `obsync_maintenance_orphan_blobs_deleted_total`
 - counted at each scrape from the database: `obsync_users`, `obsync_vaults`, `obsync_devices_active`, `obsync_storage_used_bytes` (left out of a scrape whose query fails, counted in `obsync_scrape_errors_total`)
 
 A useful alert: `time() - obsync_maintenance_last_success_timestamp_seconds > 3 * 86400` (maintenance has not succeeded for three days).

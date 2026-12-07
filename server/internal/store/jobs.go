@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -321,4 +322,90 @@ func (s *Store) DeleteDeadChunks(ctx context.Context, cs []DeadChunk, touchedBef
 		return nil, err
 	}
 	return deleted, nil
+}
+
+// blobKeyBatch is how many keys one query by blob key looks up.
+const blobKeyBatch = 500
+
+// BlobKeysExist reports which of keys some chunk row names as its blob,
+// committed or not; keys with no row are absent from the map. It queries
+// blobKeyBatch keys at a time.
+func (s *Store) BlobKeysExist(ctx context.Context, keys []string) (map[string]bool, error) {
+	found := make(map[string]bool)
+	err := s.queryByKeys(ctx, `SELECT blob_key FROM chunks WHERE blob_key IN `, keys, func(rows *sql.Rows) error {
+		var k string
+		if err := rows.Scan(&k); err != nil {
+			return err
+		}
+		found[k] = true
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("look up blob keys: %w", err)
+	}
+	return found, nil
+}
+
+// queryByKeys runs query, which ends in "IN ", with a placeholder list for
+// keys appended, blobKeyBatch keys at a time, and calls scan for each row.
+func (s *Store) queryByKeys(ctx context.Context, query string, keys []string, scan func(*sql.Rows) error) error {
+	return inKeyBatches(keys, func(marks string, args []any) error {
+		rows, err := s.db.QueryContext(ctx, query+marks, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			if err := scan(rows); err != nil {
+				return err
+			}
+		}
+		return rows.Err()
+	})
+}
+
+// inKeyBatches calls fn with keys blobKeyBatch at a time, as query arguments
+// and the matching "(?, ?, …)" placeholder list. Only placeholders are ever
+// put into SQL text; the keys are bound as arguments.
+func inKeyBatches(keys []string, fn func(marks string, args []any) error) error {
+	for len(keys) > 0 {
+		n := min(len(keys), blobKeyBatch)
+		args := make([]any, n)
+		for i, k := range keys[:n] {
+			args[i] = k
+		}
+		keys = keys[n:]
+		if err := fn("("+strings.TrimSuffix(strings.Repeat("?, ", n), ", ")+")", args); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// HasChunks reports whether any chunk row exists.
+func (s *Store) HasChunks(ctx context.Context) (bool, error) {
+	var has bool
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM chunks)`).Scan(&has); err != nil {
+		return false, fmt.Errorf("any chunks: %w", err)
+	}
+	return has, nil
+}
+
+// lastChunkActivityQuery reads the latest touched_at through the index
+// chunks_touched.
+const lastChunkActivityQuery = `SELECT MAX(touched_at) FROM chunks`
+
+// LastChunkActivity returns the latest time a chunk was uploaded or touched
+// by a client (an upload, a check for existing chunks, a commit). Nothing
+// else writes touched_at: maintenance only reads it. ok is false when there
+// are no chunks.
+func (s *Store) LastChunkActivity(ctx context.Context) (at time.Time, ok bool, err error) {
+	var ms sql.NullInt64
+	if err := s.db.QueryRowContext(ctx, lastChunkActivityQuery).Scan(&ms); err != nil {
+		return time.Time{}, false, fmt.Errorf("last chunk activity: %w", err)
+	}
+	if !ms.Valid {
+		return time.Time{}, false, nil
+	}
+	return time.UnixMilli(ms.Int64).UTC(), true, nil
 }

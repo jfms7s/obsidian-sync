@@ -1,7 +1,8 @@
 // Package jobs runs periodic maintenance: retention pruning, chunk garbage
-// collection, then (daily) removal of stale blob temp files. A database lease makes
-// one process run it at a time, and lets obsync admin export keep it from
-// deleting anything while a backup is taken.
+// collection, then removal of stale blob temp files (once a day in the
+// server, on every pass run on demand) and, in the server only, of orphaned
+// blobs. A database lease makes one process run it at a time, and lets
+// obsync admin export keep it from deleting anything while a backup is taken.
 package jobs
 
 import (
@@ -36,9 +37,26 @@ const (
 	// staleTempAge is how old a blob temp file must be before it is swept;
 	// younger ones may belong to a Put still running in some process.
 	staleTempAge = time.Hour
-	// sweepInterval is the least time between two temp sweeps. A sweep walks
-	// the whole blob tree, and temp files only appear after a crash.
+	// sweepInterval is the least time between two sweeps of the blob
+	// directory (temp files and orphaned blobs) by any server using the
+	// database. A sweep walks the whole blob tree, and temp files and orphans
+	// only appear after a crash or a failed delete.
 	sweepInterval = 24 * time.Hour
+	// sweepJob names the blob sweep in the database's job_runs table.
+	sweepJob = "blob_sweep"
+	// orphanBatch is how many old blob keys the orphan sweep collects before
+	// it checks them for rows.
+	orphanBatch = gcBatch
+	// maxOrphanDeletes caps the blobs one orphan sweep deletes, so a mistake
+	// costs at most this many blobs a day while an operator notices the
+	// warning and the metric.
+	maxOrphanDeletes = 10_000
+	// maxOrphanCandidates caps the orphan candidates recorded in the
+	// database; a sweep records no new ones while the table holds this many.
+	maxOrphanCandidates = 10_000
+	// orphanWarnAbove is how many orphans one sweep may delete, or newly
+	// find, before it logs that at WARN rather than INFO.
+	orphanWarnAbove = 100
 )
 
 // TempSweeper is implemented by blob stores that can leave temp files behind
@@ -49,6 +67,14 @@ type TempSweeper interface {
 	SweepTemp(ctx context.Context, olderThan time.Duration) (int, error)
 }
 
+// OrphanSweeper is implemented by blob stores that can list their blobs
+// (blob.FS). The runner then reclaims old blobs that no chunk row names.
+type OrphanSweeper interface {
+	// WalkKeys calls fn with each blob key last written more than olderThan
+	// ago, skipping temp files, and stops with fn's error.
+	WalkKeys(ctx context.Context, olderThan time.Duration, fn func(key string) error) error
+}
+
 type Store interface {
 	AcquireLease(ctx context.Context, name, holder string, ttl time.Duration) (bool, error)
 	ReleaseLease(ctx context.Context, name, holder string) error
@@ -56,14 +82,34 @@ type Store interface {
 	Prune(ctx context.Context, p store.PrunePolicy) (store.PruneStats, error)
 	DeadChunks(ctx context.Context, touchedBeforeMs int64, limit int) ([]store.DeadChunk, error)
 	DeleteDeadChunks(ctx context.Context, cs []store.DeadChunk, touchedBeforeMs int64) ([]store.DeadChunk, error)
+	BlobKeysExist(ctx context.Context, keys []string) (map[string]bool, error)
+	HasChunks(ctx context.Context) (bool, error)
+	LastChunkActivity(ctx context.Context) (at time.Time, ok bool, err error)
+	ClaimJobRun(ctx context.Context, name string, at time.Time, every time.Duration) (bool, error)
+	OrphanCandidates(ctx context.Context, keys []string) (map[string]store.OrphanCandidate, error)
+	RecordOrphanCandidates(ctx context.Context, keys []string, holder string, at time.Time) error
+	DropOrphanCandidates(ctx context.Context, keys []string) error
+	DropOrphanCandidatesSeenBefore(ctx context.Context, at time.Time) (int, error)
+	CountOrphanCandidates(ctx context.Context) (int, error)
 }
 
 type Config struct {
 	Interval  time.Duration // <= 0 means one hour
 	Retention config.Retention
 	GCGrace   time.Duration
+	// ChunkBlobKey reports whether a blob key has the shape the upload path
+	// gives chunk blobs (syncsvc.IsBlobKey). The orphan sweep deletes only
+	// such keys; nil turns the orphan sweep off.
+	ChunkBlobKey func(key string) bool
 	// Metrics counts the passes and what they removed; nil records nothing.
 	Metrics *metrics.Obsync
+	// LongRunning marks the runner of a server process (obsync serve), which
+	// lives as long as the process. Only such a runner sweeps the blob
+	// directory once a day per database, claiming the day in the database,
+	// and reclaims orphaned blobs. Any other runner (obsync admin maintenance
+	// run) sweeps stale temp files on every pass, and leaves the daily claim
+	// and the orphan candidates alone.
+	LongRunning bool
 }
 
 type Runner struct {
@@ -75,15 +121,33 @@ type Runner struct {
 	log    *slog.Logger
 	// leaseRenew is how often a running pass renews its lease.
 	leaseRenew time.Duration
-
-	lastSweep time.Time // zero until the first sweep
+	// sweepNow is the clock of the blob sweep: when it may run and how long
+	// an orphan has been a candidate. It is the real clock even when now is
+	// not, so a pass "as of" a later time neither ages candidates nor holds
+	// real sweeps off.
+	sweepNow func() time.Time
+	// uptime is how long the runner has existed, by the monotonic clock, so
+	// a step of the wall clock does not change it. An orphan is deleted only
+	// by a runner that has existed for its whole wait.
+	uptime func() time.Duration
+	// firstActivity is store.LastChunkActivity as this runner's first orphan
+	// sweep read it (zero if there was none), once activityRead is set. Every
+	// candidate this runner records is recorded at or after that sweep.
+	firstActivity time.Time
+	activityRead  bool
+	// maxOrphanDeletes and maxOrphanCandidates cap the orphan sweep.
+	maxOrphanDeletes, maxOrphanCandidates int
 }
 
 func New(st Store, blobs blob.Store, cfg Config, now func() time.Time, log *slog.Logger) *Runner {
 	if cfg.Interval <= 0 {
 		cfg.Interval = defaultInterval
 	}
-	return &Runner{st: st, blobs: blobs, cfg: cfg, holder: ids.New(), now: now, log: log, leaseRenew: passLeaseRenew}
+	started := time.Now() // carries a monotonic clock reading
+	return &Runner{st: st, blobs: blobs, cfg: cfg, holder: ids.New(), now: now, log: log,
+		leaseRenew: passLeaseRenew, sweepNow: time.Now,
+		uptime:           func() time.Duration { return time.Since(started) },
+		maxOrphanDeletes: maxOrphanDeletes, maxOrphanCandidates: maxOrphanCandidates}
 }
 
 // Run calls RunOnce immediately and then every Interval until ctx ends. On
@@ -256,17 +320,39 @@ func (r *Runner) maintain(ctx context.Context) (rep Report, err error) {
 	}
 	r.log.Info("maintenance done",
 		"versions_pruned", rep.VersionsPruned, "files_purged", rep.FilesPurged, "chunks_deleted", rep.ChunksDeleted)
-	if r.lastSweep.IsZero() || now.Sub(r.lastSweep) >= sweepInterval {
+	if !r.cfg.LongRunning {
+		// A pass on demand removes stale temp files now, and leaves the
+		// orphan sweep to the server.
 		r.sweepTemp(ctx)
-		r.lastSweep = now
+		return rep, nil
+	}
+	if at, ok := r.claimSweep(ctx); ok {
+		r.sweepTemp(ctx)
+		r.sweepOrphans(ctx, at)
 	}
 	return rep, nil
 }
 
-// sweepTemp removes stale blob temp files if the blob store supports it. A
-// runner calls it on its first pass and then at most once per sweepInterval.
-// It runs under the lease, which the pass renews while the walk lasts. Failures are only wasted space, so they are
-// logged rather than failing the pass.
+// claimSweep reports whether this pass sweeps the blob directory, and the
+// time it claimed: it sweeps when no server using the database has swept it
+// in the last sweepInterval. The claim is recorded in the database before
+// the sweep, so restarts do not each sweep, and a sweep cut short waits for
+// the next slot. If the claim cannot be made, nothing is swept.
+func (r *Runner) claimSweep(ctx context.Context) (at time.Time, ok bool) {
+	at = r.sweepNow()
+	ok, err := r.st.ClaimJobRun(ctx, sweepJob, at, sweepInterval)
+	if err != nil {
+		if ctx.Err() == nil {
+			r.log.Warn("claim the blob sweep", "err", err)
+		}
+		return time.Time{}, false
+	}
+	return at, ok
+}
+
+// sweepTemp removes stale blob temp files if the blob store supports it. It
+// runs under the lease, which the pass renews while the walk lasts. Failures
+// are only wasted space, so they are logged rather than failing the pass.
 func (r *Runner) sweepTemp(ctx context.Context) {
 	sw, ok := r.blobs.(TempSweeper)
 	if !ok {
@@ -278,6 +364,277 @@ func (r *Runner) sweepTemp(ctx context.Context) {
 	}
 	if err != nil && ctx.Err() == nil {
 		r.log.Warn("sweep blob temp files", "err", err)
+	}
+}
+
+// errOrphanCap ends an orphan sweep that has deleted maxOrphanDeletes blobs.
+var errOrphanCap = errors.New("orphan sweep cap reached")
+
+// sweepOrphans reclaims blob files that no chunk row names, in two phases,
+// if the blob store can list its blobs and the runner knows the chunk blob
+// key shape. Such blobs are left by a blob delete that failed after its row
+// was deleted (chunk GC, obsync admin user delete) or by a crash between an
+// upload's blob write and its row insert. at is the time the sweep was
+// claimed. Failures are logged, not returned: they only waste space.
+//
+// The sweep looks only at blobs last written more than the GC grace period
+// ago (by the real clock) whose key has the upload path's shape. One with no
+// chunk row is first recorded as a candidate in the database, as seen at at.
+// It is deleted only when a later sweep of this same runner finds it still
+// old and still without a row, and all of these hold:
+//   - the sweep was claimed at least wait = max(GC grace, sweepInterval)
+//     after the one that recorded it;
+//   - the runner has existed for at least wait, by the monotonic clock, so
+//     a forward step of the wall clock cannot shorten the wait;
+//   - a client uploaded or touched a chunk in this database after the
+//     candidate was recorded: the latest chunk activity
+//     (store.LastChunkActivity) is later than both the candidate's first
+//     sighting and the latest activity this runner's first sweep read. The
+//     second comparison sets two touched_at values against each other, so
+//     it holds even when touched_at was written by a clock ahead of this
+//     process's (an export from a host whose clock is ahead);
+//   - a re-check right before the delete still finds no row.
+//
+// Candidates that got a row, or that a complete walk no longer finds, are
+// forgotten.
+//
+// Why a database that does not belong to the blob directory cannot cost
+// blobs: a restore drill that points an old copy of the database (an export)
+// at the live blob directory sees every blob uploaded since the copy as
+// rowless. But the sweep only records those, and a drill with no clients
+// syncing to it never deletes them however long it runs, since nothing
+// touches a chunk in its database after it recorded them (maintenance only
+// reads touched_at), whatever clock wrote the copy's touched_at. A one-off
+// process (obsync admin maintenance run) does not sweep orphans at all, and
+// candidates recorded by another runner (the live server, an earlier drill)
+// start their wait over.
+//
+// Why this cannot delete a blob that has, or will get, a row: blob keys are
+// unique per upload (syncsvc.blobKey), so the only row that can ever name a
+// blob is the one inserted by the PutChunk that wrote it, right after the
+// write; a re-upload of a stored chunk writes no file. What is left is a
+// PutChunk that spends more than the grace period between its last write to
+// the blob and its row insert, which chunk GC already assumes does not
+// happen (it deletes chunks touched by an upload more than the grace period
+// ago); the candidate wait and the re-check only add margin.
+func (r *Runner) sweepOrphans(ctx context.Context, at time.Time) {
+	sw, ok := r.blobs.(OrphanSweeper)
+	if !ok || r.cfg.ChunkBlobKey == nil {
+		return
+	}
+	has, err := r.st.HasChunks(ctx)
+	if err == nil && !has {
+		// Blobs without a single chunk row look like a database that does
+		// not belong to this blob directory, not like all of them being
+		// orphaned.
+		r.log.Warn("skipped the orphaned blob sweep: the database has no chunks")
+		return
+	}
+	var known int
+	if err == nil {
+		known, err = r.st.CountOrphanCandidates(ctx)
+	}
+	var active time.Time
+	if err == nil {
+		active, _, err = r.st.LastChunkActivity(ctx)
+	}
+	if err != nil {
+		if ctx.Err() == nil {
+			r.log.Warn("sweep orphaned blobs", "err", err)
+		}
+		return
+	}
+	if !r.activityRead {
+		r.firstActivity, r.activityRead = active, true
+	}
+	wait := max(r.cfg.GCGrace, sweepInterval)
+	s := &orphanSweep{r: r, now: at, wait: wait, room: r.maxOrphanCandidates - known,
+		active: active, firstActive: r.firstActivity, upLongEnough: r.uptime() >= wait}
+	batch := make([]string, 0, orphanBatch)
+	// Never consider a blob younger than a temp file the sweep may remove:
+	// a Put does not go that long without writing.
+	err = sw.WalkKeys(ctx, max(r.cfg.GCGrace, staleTempAge), func(key string) error {
+		if !r.cfg.ChunkBlobKey(key) {
+			return nil
+		}
+		batch = append(batch, key)
+		if len(batch) < orphanBatch {
+			return nil
+		}
+		err := s.check(ctx, batch)
+		batch = batch[:0]
+		return err
+	})
+	if err == nil {
+		err = s.check(ctx, batch)
+	}
+	if err == nil {
+		// The walk saw every old blob: a candidate it did not see lost its
+		// file (or got young again) and is not an orphan to wait on.
+		_, err = r.st.DropOrphanCandidatesSeenBefore(ctx, s.now)
+	}
+	r.cfg.Metrics.OrphanBlobsDeleted(s.deleted)
+	s.report(ctx, err)
+}
+
+// orphanSweep is the state of one sweepOrphans.
+type orphanSweep struct {
+	r    *Runner
+	now  time.Time     // when the sweep was claimed, by sweepNow
+	wait time.Duration // how long a candidate waits before it is deleted
+	room int           // new candidates the table may still take
+	// active is the latest chunk activity in the database (zero if none),
+	// by the store's clock; in a server both it and sweepNow are time.Now.
+	active time.Time
+	// firstActive is the latest chunk activity this runner's first sweep
+	// read (zero if none). active must be later than it too, so touched_at
+	// from a clock ahead of sweepNow (a copy of another host's database)
+	// does not pass for activity without a client.
+	firstActive time.Time
+	// upLongEnough reports whether the runner has existed for wait.
+	upLongEnough bool
+
+	deleted, found int
+	full           bool // a candidate was not recorded for lack of room
+	// heldUptime and heldIdle count the candidates that waited long enough
+	// by the sweep clock but were kept: the runner has not existed for the
+	// wait, or no chunk activity followed their recording.
+	heldUptime, heldIdle int
+}
+
+// check sorts one batch of old, upload-shaped blob keys: it forgets
+// candidates that have a row, records the rowless ones as seen, and deletes
+// those that have waited long enough.
+func (s *orphanSweep) check(ctx context.Context, keys []string) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	st := s.r.st
+	named, err := st.BlobKeysExist(ctx, keys)
+	if err != nil {
+		return err
+	}
+	var rowless, withRow []string
+	for _, k := range keys {
+		if named[k] {
+			withRow = append(withRow, k)
+		} else {
+			rowless = append(rowless, k)
+		}
+	}
+	if len(withRow) > 0 {
+		if err := st.DropOrphanCandidates(ctx, withRow); err != nil {
+			return err
+		}
+	}
+	if len(rowless) == 0 {
+		return nil
+	}
+	known, err := st.OrphanCandidates(ctx, rowless)
+	if err != nil {
+		return err
+	}
+	var seen, ripe []string
+	for _, k := range rowless {
+		c, ok := known[k]
+		switch {
+		case ok && c.SeenBy == s.r.holder && s.now.Sub(c.FirstSeen) >= s.wait:
+			seen = append(seen, k)
+			switch {
+			case !s.upLongEnough: // the wall clock stepped forward
+				s.heldUptime++
+			case !s.active.After(c.FirstSeen), !s.active.After(s.firstActive): // nobody uses this database
+				s.heldIdle++
+			default:
+				ripe = append(ripe, k)
+			}
+		case ok: // waiting, or recorded by another runner: start over
+			seen = append(seen, k)
+		case s.room > 0:
+			s.room--
+			s.found++
+			seen = append(seen, k)
+		default:
+			s.full = true
+		}
+	}
+	if err := st.RecordOrphanCandidates(ctx, seen, s.r.holder, s.now); err != nil {
+		return err
+	}
+	return s.delete(ctx, ripe)
+}
+
+// delete deletes the ripe candidates that still have no row, up to the
+// sweep's cap, and forgets them.
+func (s *orphanSweep) delete(ctx context.Context, ripe []string) (err error) {
+	if len(ripe) == 0 {
+		return nil
+	}
+	// Look again right before deleting.
+	named, err := s.r.st.BlobKeysExist(ctx, ripe)
+	if err != nil {
+		return err
+	}
+	var gone []string
+	for _, k := range ripe {
+		if named[k] {
+			gone = append(gone, k) // got a row: not an orphan
+			continue
+		}
+		if s.deleted >= s.r.maxOrphanDeletes {
+			err = errOrphanCap
+			break
+		}
+		if err = ctx.Err(); err != nil { // the lease was lost, or the server stops
+			break
+		}
+		if derr := s.r.blobs.Delete(ctx, k); derr != nil {
+			s.r.log.Warn("delete orphaned blob", "blob_key", k, "err", derr)
+			continue
+		}
+		s.deleted++
+		gone = append(gone, k)
+	}
+	if len(gone) > 0 {
+		if derr := s.r.st.DropOrphanCandidates(ctx, gone); derr != nil && err == nil {
+			err = derr
+		}
+	}
+	return err
+}
+
+// report logs what the sweep did: at WARN when it hit a cap or did more than
+// orphanWarnAbove of something, since a database that does not belong to
+// the blob directory looks like that.
+func (s *orphanSweep) report(ctx context.Context, err error) {
+	log := s.r.log
+	capped := errors.Is(err, errOrphanCap)
+	switch {
+	case capped || s.deleted > orphanWarnAbove:
+		log.Warn("deleted orphaned blobs", "removed", s.deleted, "capped", capped)
+	case s.deleted > 0:
+		log.Info("deleted orphaned blobs", "removed", s.deleted, "capped", false)
+	}
+	switch {
+	case s.found > orphanWarnAbove:
+		log.Warn("found blob files no chunk names; if this database belongs to this blob directory, "+
+			"they are deleted a day or more from now", "found", s.found)
+	case s.found > 0:
+		log.Info("found blob files no chunk names; they are deleted a day or more from now", "found", s.found)
+	}
+	if s.full {
+		log.Warn("orphaned blob candidates not recorded: the table is full", "max", s.r.maxOrphanCandidates)
+	}
+	if s.heldUptime > 0 {
+		log.Info("held back deleting orphaned blobs: this process has not run for their whole wait",
+			"held", s.heldUptime, "wait", s.wait)
+	}
+	if s.heldIdle > 0 {
+		log.Info("held back deleting orphaned blobs: no chunk was uploaded or committed in this database since they were found",
+			"held", s.heldIdle)
+	}
+	if err != nil && !capped && ctx.Err() == nil {
+		log.Warn("sweep orphaned blobs", "err", err)
 	}
 }
 

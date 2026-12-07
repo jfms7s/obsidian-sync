@@ -119,6 +119,7 @@ func Build(ctx context.Context, cfg config.Config, log *slog.Logger, opts Option
 	}
 	jc := JobsConfig(cfg)
 	jc.Metrics = m
+	jc.LongRunning = true // the server's runner: the daily blob sweep and orphans are its job
 	runner := jobs.New(st, blobs, jc, time.Now, log)
 	return &App{Store: st, Blobs: blobs, Handler: handler, Hub: h, Jobs: runner, Metrics: m, profiling: cfg.Profiling, log: log}, nil
 }
@@ -187,9 +188,11 @@ func OpenStore(ctx context.Context, cfg config.Config) (*store.Store, error) {
 }
 
 // JobsConfig is the maintenance runner's configuration, for serve and for
-// obsync admin maintenance run alike.
+// obsync admin maintenance run alike. It describes a one-off runner; serve
+// sets LongRunning on top.
 func JobsConfig(cfg config.Config) jobs.Config {
-	return jobs.Config{Interval: cfg.JobsInterval(), Retention: cfg.Retention, GCGrace: cfg.GCGrace()}
+	return jobs.Config{Interval: cfg.JobsInterval(), Retention: cfg.Retention, GCGrace: cfg.GCGrace(),
+		ChunkBlobKey: syncsvc.IsBlobKey}
 }
 
 // OpenBlobs builds the configured blob store. Every command that touches

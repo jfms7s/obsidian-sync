@@ -53,6 +53,7 @@ type Obsync struct {
 	versionsPruned   *Counter
 	filesPurged      *Counter
 	chunksDeleted    *Counter
+	orphansDeleted   *Counter
 }
 
 // NewObsync declares every obsync metric. stats is called once per scrape
@@ -74,6 +75,7 @@ func NewObsync(version string, stats func(context.Context) (Stats, error)) *Obsy
 		versionsPruned:   r.NewCounter("obsync_maintenance_versions_pruned_total", "Versions removed by history retention or trash purge."),
 		filesPurged:      r.NewCounter("obsync_maintenance_files_purged_total", "Deleted files whose time in the trash ran out."),
 		chunksDeleted:    r.NewCounter("obsync_maintenance_chunks_deleted_total", "Chunks no version references any more, deleted."),
+		orphansDeleted:   r.NewCounter("obsync_maintenance_orphan_blobs_deleted_total", "Blob files no chunk names, deleted by the blob sweep."),
 	}
 	r.NewInfo("obsync_build_info", "The running build; always 1.", "version", version)
 	scrapeErrors := r.NewCounter("obsync_scrape_errors_total", "Scrapes whose database counts could not be read (those gauges were left out).")
@@ -191,4 +193,12 @@ func (o *Obsync) MaintenanceDone(now time.Time, versionsPruned, filesPurged, chu
 	o.versionsPruned.Add(uint64(max(versionsPruned, 0)))
 	o.filesPurged.Add(uint64(max(filesPurged, 0)))
 	o.chunksDeleted.Add(uint64(max(chunksDeleted, 0)))
+}
+
+// OrphanBlobsDeleted counts blob files the blob sweep deleted because no
+// chunk named them.
+func (o *Obsync) OrphanBlobsDeleted(n int) {
+	if o != nil {
+		o.orphansDeleted.Add(uint64(max(n, 0)))
+	}
 }

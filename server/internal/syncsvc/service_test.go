@@ -6,6 +6,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -134,6 +135,71 @@ func TestPutChunkTwiceStoresOnce(t *testing.T) {
 	}
 	if n := f.blobCount(t); n != 1 {
 		t.Fatalf("%d blobs on disk, want 1", n)
+	}
+}
+
+// The orphaned-blob sweep relies on blob keys being unique per upload: a
+// re-upload of a stored chunk writes no file and never rewrites an existing
+// one, so a blob file with an old modification time can never be about to
+// get a chunk row.
+func TestPutChunkNeverReusesABlobKey(t *testing.T) {
+	f := newFixture(t)
+	f.put(t, storetest.ChunkID(1), "hello")
+	key, _, err := f.st.ChunkBlob(ctx, f.vault.ID, storetest.ChunkID(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !syncsvc.IsBlobKey(key) {
+		t.Fatalf("IsBlobKey(%q) = false for a key PutChunk wrote", key)
+	}
+	p := filepath.Join(f.blobDir, filepath.FromSlash(key))
+	old := time.Now().Add(-48 * time.Hour).Truncate(time.Second)
+	if err := os.Chtimes(p, old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	f.put(t, storetest.ChunkID(1), "hello")
+	info, err := os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.ModTime().Equal(old) {
+		t.Fatalf("re-upload rewrote the stored blob (mtime %v, want %v)", info.ModTime(), old)
+	}
+	if again, _, _ := f.st.ChunkBlob(ctx, f.vault.ID, storetest.ChunkID(1)); again != key {
+		t.Fatalf("blob key changed from %s to %s", key, again)
+	}
+	if n := f.blobCount(t); n != 1 {
+		t.Fatalf("%d blobs on disk, want 1", n)
+	}
+
+	f.put(t, storetest.ChunkID(2), "hello")
+	other, _, err := f.st.ChunkBlob(ctx, f.vault.ID, storetest.ChunkID(2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if other == key || !syncsvc.IsBlobKey(other) {
+		t.Fatalf("second chunk's key %q (first %q)", other, key)
+	}
+}
+
+func TestIsBlobKey(t *testing.T) {
+	v := "0123456789abcdef0123456789abcdef" // a vault id
+	h := "ab" + strings.Repeat("0", 30)
+	for key, want := range map[string]bool{
+		v + "/ab/" + h:                   true,
+		v + "/cd/" + h:                   false, // directory is not the name's prefix
+		"test/" + h:                      false,
+		"backup/blobs/" + v + "/ab/" + h: false, // e.g. an export made inside the blob directory
+		v + "/ab/" + h + "/x":            false,
+		v[:31] + "/ab/" + h:              false,
+		v + "/ab/" + h[:31]:              false,
+		strings.ToUpper(v) + "/ab/" + h:  false,
+		"":                               false,
+	} {
+		if got := syncsvc.IsBlobKey(key); got != want {
+			t.Errorf("IsBlobKey(%q) = %v, want %v", key, got, want)
+		}
 	}
 }
 
