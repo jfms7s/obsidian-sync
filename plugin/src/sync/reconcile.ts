@@ -1,5 +1,6 @@
 // Reconcile (spec §5.6): compare the server's heads and the local file
 // system with local state, and queue whatever events missed.
+import type { RemoteHead } from '../api/types';
 import { fileIdFor } from '../crypto/objects';
 import { toHex } from '../util/bytes';
 import { normalizePath } from '../util/path';
@@ -66,9 +67,14 @@ export async function reconcile(ctx: SyncContext): Promise<ReconcileResult> {
 
   // 1. Remote heads this device has not applied (failed files after their
   // backoff). The records from before step 1 do: each head is another file,
-  // and one applied here is not looked at again in this step.
-  for (const head of heads) {
-    if (await ensureHeadApplied(ctx, head.fileId, head.versionId, before.get(toHex(head.fileId)))) fetched++;
+  // and one applied here is not looked at again in this step. The vault's
+  // ignore file goes first, as in pull: its rules, read again once it is
+  // applied, decide about the rest.
+  const isRules = (h: RemoteHead) => toHex(h.fileId) === ctx.vaultIgnoreFileId;
+  for (const head of [...heads.filter(isRules), ...heads.filter((h) => !isRules(h))]) {
+    if (!(await ensureHeadApplied(ctx, head.fileId, head.versionId, before.get(toHex(head.fileId))))) continue;
+    fetched++;
+    if (isRules(head)) await ctx.reloadVaultIgnore?.();
   }
 
   // 2. Local files that are new or changed without an event. Step 1 changed
