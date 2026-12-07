@@ -390,3 +390,22 @@ func (s *Store) HasChunks(ctx context.Context) (bool, error) {
 	}
 	return has, nil
 }
+
+// lastChunkActivityQuery reads the latest touched_at through the index
+// chunks_touched.
+const lastChunkActivityQuery = `SELECT MAX(touched_at) FROM chunks`
+
+// LastChunkActivity returns the latest time a chunk was uploaded or touched
+// by a client (an upload, a check for existing chunks, a commit). Nothing
+// else writes touched_at: maintenance only reads it. ok is false when there
+// are no chunks.
+func (s *Store) LastChunkActivity(ctx context.Context) (at time.Time, ok bool, err error) {
+	var ms sql.NullInt64
+	if err := s.db.QueryRowContext(ctx, lastChunkActivityQuery).Scan(&ms); err != nil {
+		return time.Time{}, false, fmt.Errorf("last chunk activity: %w", err)
+	}
+	if !ms.Valid {
+		return time.Time{}, false, nil
+	}
+	return time.UnixMilli(ms.Int64).UTC(), true, nil
+}

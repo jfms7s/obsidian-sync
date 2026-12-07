@@ -3,7 +3,7 @@
 -- orphan_candidates (first_seen and seen_at in Unix ms; seen_by is the
 -- runner that recorded it); only a later sweep of the same runner, a day or
 -- more after, deletes it. job_runs holds when a job (the blob sweep) last
--- ran, so restarts and obsync admin maintenance run do not each sweep. New
+-- ran, so server restarts do not each sweep. New
 -- tables only, so an older binary (whose migration runner skips versions it
 -- does not know) still starts on this schema.
 
