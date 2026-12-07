@@ -1,6 +1,7 @@
 // A device that syncs only some folders (the CLI's --only): nothing outside
 // them arrives, leaves, or is deleted on its account, on either side.
 import { afterAll, beforeAll, describe, expect, inject, it, vi } from 'vitest';
+import { NetworkError } from '../../src/api/errors';
 import { fileIdFor } from '../../src/crypto/objects';
 import { equalBytes, toHex } from '../../src/util/bytes';
 import { makeClient, settle } from '../helpers/client';
@@ -159,6 +160,34 @@ describe('the vault ignore file on a device that syncs only some folders', () =>
     // Without a restart: the engine took the new rules.
     expect(files(b.adapter)['mimir/private/x.md']).toBe('private\n');
     expect(files(b.adapter)[IGNORE]).toBeUndefined();
+  });
+
+  it('reads the vault ignore file again when its reload failed after reconcile applied it', async () => {
+    const { a, b } = await ruled();
+    await a.adapter.write(IGNORE, text(''));
+    await settle([a]);
+    const ignoreId = await fileIdFor(b.ring.namingKey, IGNORE);
+    const [head] = await b.api.history(b.vaultId, ignoreId);
+    const { vaultSeq } = await b.api.changes(b.vaultId, 0);
+    await b.state.setCursorAndAnchor(vaultSeq, null);
+    // The reload's request fails once, after reconcile recorded the new head.
+    const realHistory = b.api.history.bind(b.api);
+    let failed = false;
+    const spy = vi.spyOn(b.api, 'history').mockImplementation(async (vaultId, fileId) => {
+      if (!failed && equalBytes(fileId, ignoreId) && (await b.state.getFile(toHex(ignoreId)))?.versionId === toHex(head!.versionId)) {
+        failed = true;
+        throw new NetworkError('offline');
+      }
+      return realHistory(vaultId, fileId);
+    });
+    b.engine.requestReconcile();
+    await b.engine.runCycle();
+    expect(failed).toBe(true);
+    expect(b.engine.status).toBe('offline'); // the cycle failed
+    spy.mockRestore();
+    await settle([a, b]);
+    // Without a restart: the next cycles read the rules again.
+    expect(files(b.adapter)['mimir/private/x.md']).toBe('private\n');
   });
 
   it('drops the rules when the vault ignore file is deleted', async () => {
