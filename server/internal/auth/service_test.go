@@ -15,6 +15,7 @@ import (
 	"github.com/jfms7s/obsidian-sync/server/internal/apperr"
 	"github.com/jfms7s/obsidian-sync/server/internal/auth"
 	"github.com/jfms7s/obsidian-sync/server/internal/ids"
+	"github.com/jfms7s/obsidian-sync/server/internal/limits"
 	"github.com/jfms7s/obsidian-sync/server/internal/metrics"
 	"github.com/jfms7s/obsidian-sync/server/internal/store"
 	"github.com/jfms7s/obsidian-sync/server/internal/store/storetest"
@@ -345,7 +346,7 @@ func TestOverlongPasswordIsInvalid(t *testing.T) {
 // A password of exactly the 1,024-byte limit is checked like any other, at
 // login and when an authenticated user re-enters it.
 func TestPasswordAtTheByteLimitIsAccepted(t *testing.T) {
-	long := strings.Repeat("a", 1024)
+	long := strings.Repeat("a", limits.MaxPasswordBytes)
 	st, clk := storetest.New(t)
 	seedAlice(t, st, mustHash(t, long))
 	svc := newServiceWith(t, st, auth.Options{Params: auth.FastParams, Now: clk.Now})
