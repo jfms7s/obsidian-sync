@@ -2,6 +2,7 @@ package auth_test
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -103,6 +104,21 @@ func TestLoginWithRecoveryCode(t *testing.T) {
 	}
 	if err := login(svc, "correct horse", "abcde-fghjk"); !errors.Is(err, auth.ErrInvalidCredentials) {
 		t.Fatalf("made-up recovery code: err = %v", err)
+	}
+}
+
+// A second-factor code is checked up to 64 bytes, padding included; a longer
+// one is refused unread and stays unspent.
+func TestSecondFactorCodeByteLimit(t *testing.T) {
+	svc, st, _ := newService(t)
+	codes := withTOTP(t, st)
+	pad := func(code string, n int) string { return code + strings.Repeat(" ", n-len(code)) }
+
+	if err := login(svc, "correct horse", pad(codes[0], 65)); !errors.Is(err, auth.ErrInvalidCredentials) {
+		t.Fatalf("65-byte code: err = %v, want invalid credentials", err)
+	}
+	if err := login(svc, "correct horse", pad(codes[0], 64)); err != nil {
+		t.Fatalf("64-byte code: %v", err)
 	}
 }
 

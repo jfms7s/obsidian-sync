@@ -191,6 +191,39 @@ func TestPurgeTrash(t *testing.T) {
 	}
 }
 
+// One Prune call does all of its work: every expired trash entry is purged,
+// and history and max-versions pruning still run after the trash purge.
+func TestPruneDoesTrashHistoryAndMaxVersionsInOneCall(t *testing.T) {
+	f := newFixture(t)
+	v1 := storetest.MustCommit(t, f.st, storetest.NewVersion(f.vault.ID, storetest.FileID(1), nil))
+	storetest.MustCommit(t, f.st, storetest.NewVersion(f.vault.ID, storetest.FileID(1), v1.VersionID))
+	for _, file := range [][]byte{storetest.FileID(2), storetest.FileID(3)} {
+		v := storetest.MustCommit(t, f.st, storetest.NewVersion(f.vault.ID, file, nil))
+		deleteFile(t, f, file, v.VersionID)
+	}
+	f.clk.Advance(31 * day)
+	var base []byte
+	for i := 0; i < 3; i++ {
+		base = storetest.MustCommit(t, f.st, storetest.NewVersion(f.vault.ID, storetest.FileID(4), base)).VersionID
+	}
+
+	cutoff := f.clk.Now().Add(-30 * day).UnixMilli()
+	stats, err := f.st.Prune(ctx, store.PrunePolicy{TrashCutoffMs: cutoff, HistoryCutoffMs: cutoff, MaxVersions: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Files 2 and 3 purged; file 1's old version (history) and file 4's oldest
+	// (max versions) deleted.
+	if want := (store.PruneStats{FilesPurged: 2, VersionsDeleted: 2}); stats != want {
+		t.Fatalf("stats = %+v, want %+v", stats, want)
+	}
+	for file, want := range map[byte]int{1: 1, 2: 1, 3: 1, 4: 2} {
+		if hist, _ := f.st.History(ctx, f.vault.ID, storetest.FileID(file)); len(hist) != want {
+			t.Errorf("file %d: %d versions left, want %d", file, len(hist), want)
+		}
+	}
+}
+
 func TestDeadChunks(t *testing.T) {
 	f := newFixture(t) // seeds chunks 1-4 at the fixture's start time
 	start := f.clk.Now().UnixMilli()

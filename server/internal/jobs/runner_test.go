@@ -476,6 +476,42 @@ func TestRunOnceCollectsChunksInBatches(t *testing.T) {
 	}
 }
 
+// fullBatchStore reports a full batch of dead chunks on every DeadChunks call,
+// as a store holding more dead chunks than one pass may collect would, and
+// counts the batch deletes. After limit calls it reports none, so a loop with
+// no cap ends instead of hanging.
+type fullBatchStore struct {
+	countingStore
+	deadCalls, limit int
+}
+
+func (s *fullBatchStore) DeadChunks(_ context.Context, _ int64, n int) ([]store.DeadChunk, error) {
+	s.deadCalls++
+	if s.deadCalls > s.limit {
+		return nil, nil
+	}
+	return make([]store.DeadChunk, n), nil
+}
+
+func (s *fullBatchStore) DeleteDeadChunks(context.Context, []store.DeadChunk, int64) ([]store.DeadChunk, error) {
+	s.batchDeletes++
+	return nil, nil
+}
+
+// One pass collects at most 100 batches; the rest waits for the next pass.
+func TestRunOnceCapsGCBatches(t *testing.T) {
+	st, clk := storetest.New(t)
+	blobs, _ := blob.NewFS(t.TempDir())
+	cs := &fullBatchStore{countingStore: countingStore{Store: st}, limit: 1000}
+	r := jobs.New(cs, blobs, jobs.Config{Interval: time.Hour, GCGrace: time.Hour}, clk.Now, discard())
+	if err := r.RunOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if cs.batchDeletes != 100 {
+		t.Fatalf("%d batch deletes in one pass, want the cap of 100", cs.batchDeletes)
+	}
+}
+
 // Walking the whole blob tree every pass is wasted work: the temp sweep runs
 // on the first pass and then at most once a day.
 func TestRunOnceSweepsTempFilesAtMostDaily(t *testing.T) {

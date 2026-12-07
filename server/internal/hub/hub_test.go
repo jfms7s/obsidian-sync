@@ -528,3 +528,35 @@ func TestTokenRecheckIsThrottled(t *testing.T) {
 	}
 	expectClosed(t, c)
 }
+
+// A Subscribe may name up to 100 vaults; one more is refused as a whole.
+func TestSubscribeVaultLimit(t *testing.T) {
+	e := newEnv(t)
+	c := e.authed()
+	vaultIDs := []string{e.vault.ID}
+	for len(vaultIDs) < 100 {
+		vaultIDs = append(vaultIDs, ids.New()) // valid IDs of vaults that don't exist
+	}
+	send(t, c, subscribeFrame(vaultIDs...))
+	notifies, notFound := 0, 0
+	for range vaultIDs {
+		f := recv(t, c)
+		switch {
+		case f.GetNotify().GetVaultId() == e.vault.ID:
+			notifies++
+		case f.GetError().GetCode() == apperr.VaultNotFound:
+			notFound++
+		default:
+			t.Fatalf("frame = %v, want a notify or VAULT_NOT_FOUND for each of 100 vaults", f)
+		}
+	}
+	if notifies != 1 || notFound != 99 {
+		t.Fatalf("%d notifies and %d VAULT_NOT_FOUND, want 1 and 99", notifies, notFound)
+	}
+
+	send(t, c, subscribeFrame(append(vaultIDs, ids.New())...))
+	if f := recv(t, c).GetError(); f.GetCode() != apperr.Invalid {
+		t.Fatalf("frame = %v, want INVALID for 101 vaults", f)
+	}
+	expectPongNext(t, c, 1)
+}
