@@ -217,7 +217,7 @@ Keep the server private and reach it over a VPN into the network it runs on (you
 - Keep the HTTPS name and its certificate: the plugin refuses plain `http://` except on `localhost`, so a bare IP address does not work.
 - When the VPN drops and comes back, the plugin reconnects and catches up by itself.
 
-Exposing the server to the internet is not recommended. If you do, turn on [two-step sign-in](#two-step-sign-in) for every account, and make sure the reverse proxy passes each client's own address (`OBSYNC_TRUSTED_PROXIES`); otherwise clients share the per-address rate limits and one of them can lock the others out. A VPN that translates its clients to one address has the same effect on those limits, which only matters with many devices.
+Exposing the server to the internet is not recommended. If you do, turn on [two-step sign-in](#two-step-sign-in) for every account, and make sure the reverse proxy passes each client's own address (`OBSYNC_TRUSTED_PROXIES`); otherwise clients share the per-address rate limits and one of them can lock the others out. Password attempts (sign-in, and re-entering the password to replace keys or change two-step sign-in) are limited per account and client address, 5 and then one a minute, so wrong guesses from one address do not lock the owner out elsewhere; and per account across all addresses, 50 and then one every 30 seconds, which bounds guessing spread over many addresses. Someone guessing from three or more addresses at once can still keep an account's owner from signing in until they stop. A VPN that translates its clients to one address has the same effect on those limits, which only matters with many devices.
 
 ### Two-step sign-in
 

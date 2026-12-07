@@ -156,14 +156,21 @@ func TestKeyBundlesArePerUser(t *testing.T) {
 }
 
 // serveProto sends m to the handler directly, so the reply's headers can be
-// checked.
+// checked. The request comes from httptest's default client address.
 func (e *testEnv) serveProto(method, path, token string, m proto.Message) *httptest.ResponseRecorder {
+	e.t.Helper()
+	return e.serveProtoFrom("192.0.2.1:1234", method, path, token, m)
+}
+
+// serveProtoFrom is serveProto from the client address remoteAddr.
+func (e *testEnv) serveProtoFrom(remoteAddr, method, path, token string, m proto.Message) *httptest.ResponseRecorder {
 	e.t.Helper()
 	body, err := proto.Marshal(m)
 	if err != nil {
 		e.t.Fatal(err)
 	}
 	r := httptest.NewRequest(method, path, bytes.NewReader(body))
+	r.RemoteAddr = remoteAddr
 	r.Header.Set("Content-Type", "application/x-protobuf")
 	if token != "" {
 		r.Header.Set("Authorization", "Bearer "+token)
@@ -174,14 +181,34 @@ func (e *testEnv) serveProto(method, path, token string, m proto.Message) *httpt
 }
 
 // A username locked out by failed guesses gets Retry-After with the wait for
-// its next attempt (one per minute), at login and at PUT /v1/keys.
+// its next attempt (one per minute), at login and at PUT /v1/keys, from the
+// address that spent it.
 func TestLoginLockoutSetsRetryAfter(t *testing.T) {
 	e, token := keysEnv(t)
 	for i := 0; i < 5; i++ {
-		_, _ = e.do("POST", "/v1/auth/login", "", &obsyncv1.LoginRequest{Username: "alice", Password: "guess"}, nil)
+		_ = e.serveProto("POST", "/v1/auth/login", "", &obsyncv1.LoginRequest{Username: "alice", Password: "guess"})
 	}
 	wantLimited(t, e.serveProto("POST", "/v1/auth/login", "", &obsyncv1.LoginRequest{Username: "alice", Password: "correct horse"}), "60")
 	e.clk.Advance(29500 * time.Millisecond)
 	wantLimited(t, e.serveProto("PUT", "/v1/keys", token, replacement("correct horse")), "31")
 	e.wantStoredBundle(token, validBundle())
+}
+
+// Failed logins from one client address lock that address out of the
+// username, not the username: the owner still logs in and replaces the key
+// bundle from another address.
+func TestLoginLockoutIsPerClientAddress(t *testing.T) {
+	e, token := keysEnv(t)
+	const attacker, owner = "198.51.100.7:4000", "203.0.113.9:5000"
+	for i := 0; i < 5; i++ {
+		_ = e.serveProtoFrom(attacker, "POST", "/v1/auth/login", "", &obsyncv1.LoginRequest{Username: "alice", Password: "guess"})
+	}
+	wantLimited(t, e.serveProtoFrom(attacker, "POST", "/v1/auth/login", "", &obsyncv1.LoginRequest{Username: "alice", Password: "correct horse"}), "60")
+	wantLimited(t, e.serveProtoFrom(attacker, "PUT", "/v1/keys", token, replacement("correct horse")), "60")
+	if w := e.serveProtoFrom(owner, "POST", "/v1/auth/login", "", &obsyncv1.LoginRequest{Username: "alice", Password: "correct horse"}); w.Code != http.StatusOK {
+		t.Fatalf("owner login from another address = %d %q", w.Code, w.Body.Bytes())
+	}
+	if w := e.serveProtoFrom(owner, "PUT", "/v1/keys", token, replacement("correct horse")); w.Code != http.StatusNoContent {
+		t.Fatalf("key replacement from another address = %d %q", w.Code, w.Body.Bytes())
+	}
 }

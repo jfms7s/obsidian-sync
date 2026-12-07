@@ -16,7 +16,7 @@ func (h *handlers) login(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, r, err)
 		return
 	}
-	res, err := h.auth.Login(r.Context(), auth.LoginRequest{
+	res, err := h.auth.Login(h.withClientAddr(r), auth.LoginRequest{
 		Username: req.Username, Password: req.Password, DeviceName: req.DeviceName, Platform: req.Platform, TOTPCode: req.TotpCode,
 	})
 	if err != nil {

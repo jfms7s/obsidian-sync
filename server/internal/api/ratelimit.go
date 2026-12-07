@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/netip"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/jfms7s/obsidian-sync/server/internal/apperr"
+	"github.com/jfms7s/obsidian-sync/server/internal/auth"
 	"github.com/jfms7s/obsidian-sync/server/internal/clientip"
 	obsyncv1 "github.com/jfms7s/obsidian-sync/server/internal/gen/obsync/v1"
 	"github.com/jfms7s/obsidian-sync/server/internal/metrics"
@@ -127,6 +129,15 @@ func (h *handlers) clientKeys(r *http.Request) (key, aggregate string) {
 		})
 	}
 	return key, aggregate
+}
+
+// withClientAddr returns r's context carrying its client address key, for the
+// auth service's login limiter (see auth.WithClientAddr). The key is the one
+// the per-address request limits use: the address behind trusted proxies, an
+// IPv6 client by its /56.
+func (h *handlers) withClientAddr(r *http.Request) context.Context {
+	key, _ := h.clientKeys(r)
+	return auth.WithClientAddr(r.Context(), key)
 }
 
 // ipLimited spends one of the client address's unauthenticated requests
