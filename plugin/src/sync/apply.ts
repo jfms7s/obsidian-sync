@@ -54,8 +54,8 @@ function record(fileId: string, path: string, versionId: string, v: RemoteVersio
  * never count: such a file is then shadowed or applied as any other, which
  * deletes nothing. So is a restored head older than the deleted version (the
  * file was edited between the backup and its deletion): a known gap, which
- * loses no data but leaves the server a live head that a case-insensitive
- * device holding the winning name does not hold.
+ * loses no data but leaves the server a live head that devices where a
+ * folder or a case variant holds the name do not hold.
  */
 export function deletionLostByServer(rec: FileRecord | undefined, v: RemoteVersion): boolean {
   return !!rec && rec.deleted && rec.versionId === null && rec.deletedVersionId !== undefined && rec.deletedVersionId === toHex(v.versionId);
