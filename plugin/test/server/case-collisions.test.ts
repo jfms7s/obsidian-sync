@@ -183,4 +183,63 @@ describe('names that differ only in letter case', () => {
     const head = (await a.api.heads(a.vaultId, null)).heads.find((h) => equalBytes(h.fileId, oldId));
     expect(head?.deleted).toBe(true);
   });
+
+  /**
+   * A case-sensitive desktop and a case-insensitive laptop. The desktop
+   * creates the losing name of a case collision after a backup and deletes it
+   * again; the restore then forgets the laptop's deletion of a file the
+   * restored server never had. Returns the losing name once the restore has
+   * been noticed by the devices in online.
+   */
+  async function nameDeletedAfterBackup(online: 'both' | 'desktop'): Promise<{ laptop: SimClient; desktop: SimClient; keeps: string; lost: string }> {
+    const user = await newUser(srv);
+    const laptop = await makeClient(srv, user, { name: 'Laptop', vault: 'create', caseInsensitive: true });
+    const desktop = await makeClient(srv, user, { name: 'Desktop', vault: laptop.vaultId });
+    const keeps = await nameKeepingCollision(laptop, 'todo.md', 'TODO.md');
+    const lost = keeps === 'todo.md' ? 'TODO.md' : 'todo.md';
+    await laptop.adapter.write(keeps, text('kept note\n'));
+    await settle([laptop, desktop]);
+    const backup = await srv.snapshot();
+    await desktop.adapter.write(lost, text('short-lived note\n'));
+    await settle([laptop, desktop]); // shadowed on the laptop, saved there as a copy
+    await desktop.adapter.remove(lost);
+    await settle([laptop, desktop]); // the laptop records the deletion
+    await srv.restore(backup);
+    await settle(online === 'both' ? [laptop, desktop] : [desktop]);
+    return { laptop, desktop, keeps, lost };
+  }
+
+  async function headOf(c: SimClient, path: string) {
+    const id = await fileIdFor(c.ring.namingKey, path);
+    return (await c.api.heads(c.vaultId, null)).heads.find((h) => equalBytes(h.fileId, id));
+  }
+
+  it('does not delete a name created again after a server restore that never had it', async () => {
+    // The restored server has no version of the losing name, so nothing
+    // brings the laptop's deletion of it back. Created again later on the
+    // case-sensitive desktop, it is a new file: the laptop shadows it and
+    // must not delete it as a deletion the server lost.
+    const { laptop, desktop, keeps, lost } = await nameDeletedAfterBackup('both');
+    await desktop.adapter.write(lost, text('new note\n'));
+    await settle([laptop, desktop]);
+    expect(files(desktop.adapter)[lost]).toBe('new note\n');
+    expect(files(laptop.adapter)[keeps]).toBe('kept note\n');
+    expect(files(laptop.adapter)[lost]).toBeUndefined();
+    expect(Object.values(files(laptop.adapter))).toContain('new note\n');
+    expect((await headOf(laptop, lost))?.deleted).toBe(false);
+  });
+
+  it('does not delete a name created again after a server restore that a device offline during it never saw', async () => {
+    // As above, but the laptop was offline from before the restore until
+    // after the name was created again: it learns of the restore and of the
+    // new file in the same sync.
+    const { laptop, desktop, keeps, lost } = await nameDeletedAfterBackup('desktop');
+    await desktop.adapter.write(lost, text('new note\n'));
+    await settle([desktop]);
+    await settle([laptop, desktop]);
+    expect(files(desktop.adapter)[lost]).toBe('new note\n');
+    expect(files(laptop.adapter)[keeps]).toBe('kept note\n');
+    expect(Object.values(files(laptop.adapter))).toContain('new note\n');
+    expect((await headOf(laptop, lost))?.deleted).toBe(false);
+  });
 });

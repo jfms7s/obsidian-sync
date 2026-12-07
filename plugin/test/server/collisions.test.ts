@@ -103,6 +103,35 @@ describe('a file and a folder wanting the same path', () => {
     const head = (await a.api.heads(a.vaultId, null)).heads.find((h) => equalBytes(h.fileId, docsId));
     expect(head?.deleted).toBe(true);
   });
+
+  it('resolves a file made again after a server restore that never had it like any file meeting a folder', async () => {
+    // A file "docs" is made and deleted after a backup: the laptop's record
+    // of its deletion outlives the restore, which never had the file. Later
+    // the tablet makes the file again while the laptop, not yet pulled,
+    // makes a folder "docs".
+    const [a, b, c] = await trio();
+    await a.adapter.write('other.md', text('o\n'));
+    await settle([a, b, c]);
+    const backup = await srv.snapshot();
+    await c.adapter.write('docs', text('short-lived\n'));
+    await settle([a, b, c]);
+    await c.adapter.remove('docs');
+    await settle([a, b, c]);
+    await srv.restore(backup);
+    await settle([a, b, c]);
+    await c.adapter.write('docs', text('from tablet\n'));
+    await c.engine.runCycle();
+    await a.adapter.write('docs/x.md', text('from laptop\n'));
+    await a.engine.runCycle(); // the tablet's file meets the folder here
+    await settle([a, b, c]);
+    const settled = files(a.adapter);
+    expect(Object.keys(settled).sort()).toEqual([copies(a)[0]!, 'docs/x.md', 'other.md'].sort());
+    expect(settled[copies(a)[0]!]).toBe('from tablet\n');
+    for (const d of [b, c]) expect(files(d.adapter)).toEqual(settled);
+    const docsId = await fileIdFor(a.ring.namingKey, 'docs');
+    const head = (await a.api.heads(a.vaultId, null)).heads.find((h) => equalBytes(h.fileId, docsId));
+    expect(head?.deleted).toBe(true);
+  });
 });
 
 describe('collision details', () => {
