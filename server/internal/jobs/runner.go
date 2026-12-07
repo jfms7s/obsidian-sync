@@ -130,6 +130,11 @@ type Runner struct {
 	// a step of the wall clock does not change it. An orphan is deleted only
 	// by a runner that has existed for its whole wait.
 	uptime func() time.Duration
+	// firstActivity is store.LastChunkActivity as this runner's first orphan
+	// sweep read it (zero if there was none), once activityRead is set. Every
+	// candidate this runner records is recorded at or after that sweep.
+	firstActivity time.Time
+	activityRead  bool
 	// maxOrphanDeletes and maxOrphanCandidates cap the orphan sweep.
 	maxOrphanDeletes, maxOrphanCandidates int
 }
@@ -382,7 +387,12 @@ var errOrphanCap = errors.New("orphan sweep cap reached")
 //   - the runner has existed for at least wait, by the monotonic clock, so
 //     a forward step of the wall clock cannot shorten the wait;
 //   - a client uploaded or touched a chunk in this database after the
-//     candidate was recorded (store.LastChunkActivity);
+//     candidate was recorded: the latest chunk activity
+//     (store.LastChunkActivity) is later than both the candidate's first
+//     sighting and the latest activity this runner's first sweep read. The
+//     second comparison sets two touched_at values against each other, so
+//     it holds even when touched_at was written by a clock ahead of this
+//     process's (an export from a host whose clock is ahead);
 //   - a re-check right before the delete still finds no row.
 //
 // Candidates that got a row, or that a complete walk no longer finds, are
@@ -394,9 +404,10 @@ var errOrphanCap = errors.New("orphan sweep cap reached")
 // rowless. But the sweep only records those, and a drill with no clients
 // syncing to it never deletes them however long it runs, since nothing
 // touches a chunk in its database after it recorded them (maintenance only
-// reads touched_at). A one-off process (obsync admin maintenance run) does
-// not sweep orphans at all, and candidates recorded by another runner (the
-// live server, an earlier drill) start their wait over.
+// reads touched_at), whatever clock wrote the copy's touched_at. A one-off
+// process (obsync admin maintenance run) does not sweep orphans at all, and
+// candidates recorded by another runner (the live server, an earlier drill)
+// start their wait over.
 //
 // Why this cannot delete a blob that has, or will get, a row: blob keys are
 // unique per upload (syncsvc.blobKey), so the only row that can ever name a
@@ -433,9 +444,12 @@ func (r *Runner) sweepOrphans(ctx context.Context, at time.Time) {
 		}
 		return
 	}
+	if !r.activityRead {
+		r.firstActivity, r.activityRead = active, true
+	}
 	wait := max(r.cfg.GCGrace, sweepInterval)
 	s := &orphanSweep{r: r, now: at, wait: wait, room: r.maxOrphanCandidates - known,
-		active: active, upLongEnough: r.uptime() >= wait}
+		active: active, firstActive: r.firstActivity, upLongEnough: r.uptime() >= wait}
 	batch := make([]string, 0, orphanBatch)
 	// Never consider a blob younger than a temp file the sweep may remove:
 	// a Put does not go that long without writing.
@@ -472,6 +486,11 @@ type orphanSweep struct {
 	// active is the latest chunk activity in the database (zero if none),
 	// by the store's clock; in a server both it and sweepNow are time.Now.
 	active time.Time
+	// firstActive is the latest chunk activity this runner's first sweep
+	// read (zero if none). active must be later than it too, so touched_at
+	// from a clock ahead of sweepNow (a copy of another host's database)
+	// does not pass for activity without a client.
+	firstActive time.Time
 	// upLongEnough reports whether the runner has existed for wait.
 	upLongEnough bool
 
@@ -524,7 +543,7 @@ func (s *orphanSweep) check(ctx context.Context, keys []string) error {
 			switch {
 			case !s.upLongEnough: // the wall clock stepped forward
 				s.heldUptime++
-			case !s.active.After(c.FirstSeen): // nobody uses this database
+			case !s.active.After(c.FirstSeen), !s.active.After(s.firstActive): // nobody uses this database
 				s.heldIdle++
 			default:
 				ripe = append(ripe, k)

@@ -123,7 +123,7 @@ A blob file that no chunk names takes space and nothing reads it. Such files are
 - A file no chunk names is first only **recorded** as a candidate in the database (at most 10,000 at a time). The same server process deletes it in a later sweep only if all of these hold:
   - that sweep is at least 24 hours, and at least `OBSYNC_GC_GRACE_HOURS`, after the one that recorded it;
   - the process itself has run that long (by its monotonic clock, so setting the system clock forward does not hurry it);
-  - a client has uploaded or committed a change in this database since the file was recorded (downloading does not count);
+  - a client has uploaded or committed a change in this database since the file was recorded (downloading does not count), and since the process's first sweep: the latest such change must be later than the one that sweep saw, so a database copied from a host whose clock is ahead does not pass for one in use;
   - no chunk names it when checked again right before the delete.
 
   A candidate held back by the second or third rule stays recorded, and the sweep logs `held back deleting orphaned blobs` at INFO with the reason. A candidate another process recorded starts its wait over. So a process that runs for less than a day, or a database no client sends changes to (a restore drill, an idle server), never deletes one, and a server restarted more often than daily never reclaims them.
