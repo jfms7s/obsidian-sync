@@ -29,3 +29,10 @@ const OrphanBatch = orphanBatch
 // SetBlobs swaps r's blob store, keeping r (and its identity as the holder
 // of orphan candidates).
 func SetBlobs(r *Runner, b blob.Store) { r.blobs = b }
+
+// SetUptime makes r take how long it has existed from uptime instead of the
+// monotonic clock.
+func SetUptime(r *Runner, uptime func() time.Duration) { r.uptime = uptime }
+
+// SweepJob names the blob sweep in the database's job_runs table.
+const SweepJob = sweepJob

@@ -430,3 +430,40 @@ func TestHasChunks(t *testing.T) {
 		t.Fatalf("one chunk: has=%v err=%v", has, err)
 	}
 }
+
+// LastChunkActivity is the latest upload or touch of any chunk.
+func TestLastChunkActivity(t *testing.T) {
+	st, clk := storetest.New(t)
+	if at, ok, err := st.LastChunkActivity(ctx); err != nil || ok {
+		t.Fatalf("empty store: at=%v ok=%v err=%v", at, ok, err)
+	}
+	u := storetest.SeedUser(t, st, "alice")
+	v := storetest.SeedVault(t, st, u.ID)
+	want := func(at time.Time) {
+		t.Helper()
+		got, ok, err := st.LastChunkActivity(ctx)
+		if err != nil || !ok || !got.Equal(at) {
+			t.Fatalf("LastChunkActivity = %v, %v, %v; want %v", got, ok, err, at)
+		}
+	}
+	storetest.SeedChunk(t, st, v.ID, storetest.ChunkID(1), 1)
+	want(clk.Now())
+	clk.Advance(time.Hour)
+	storetest.SeedChunk(t, st, v.ID, storetest.ChunkID(2), 1)
+	want(clk.Now())
+	clk.Advance(time.Hour)
+	if _, err := st.TouchChunks(ctx, v.ID, [][]byte{storetest.ChunkID(1)}); err != nil {
+		t.Fatal(err)
+	}
+	want(clk.Now())
+}
+
+// The orphan sweep reads the latest chunk activity once per sweep; it must
+// come from the touched_at index, not a scan of chunks.
+func TestLastChunkActivityUsesIndex(t *testing.T) {
+	st, _ := storetest.New(t)
+	plan := store.QueryPlan(t, st, store.LastChunkActivityQuery)
+	if !strings.Contains(plan, "chunks_touched") {
+		t.Fatalf("query plan does not use chunks_touched:\n%s", plan)
+	}
+}

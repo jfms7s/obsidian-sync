@@ -368,21 +368,6 @@ func TestMaintenanceRun(t *testing.T) {
 		}
 	}
 
-	if strings.Contains(out.String(), "no chunk names") {
-		t.Errorf("output %q mentions orphaned blobs although the pass found none", out)
-	}
-
-	// Blob files the sweep found without a chunk are worth saying: many at
-	// once suggest a database that is not this blob directory's.
-	d, out = deps(t, st, blobs, "")
-	d.Maintenance = func(context.Context, time.Time) (jobs.Report, error) { return jobs.Report{OrphansFound: 4}, nil }
-	if err := admin.Run(ctx, []string{"maintenance", "run"}, d); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(out.String(), "found 4 blob files that no chunk names") {
-		t.Errorf("output %q does not report the blob files found", out)
-	}
-
 	d, _ = deps(t, st, blobs, "")
 	d.Maintenance = maintenance
 	before := time.Now()

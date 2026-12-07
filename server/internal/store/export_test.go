@@ -65,6 +65,9 @@ func CountRows(tb testing.TB, s *Store, table string) int {
 	return n
 }
 
+// LastChunkActivityQuery is the query LastChunkActivity runs.
+const LastChunkActivityQuery = lastChunkActivityQuery
+
 // QueryPlan returns the details of EXPLAIN QUERY PLAN for query, joined by
 // newlines, failing tb if the query fails.
 func QueryPlan(tb testing.TB, s *Store, query string, args ...any) string {

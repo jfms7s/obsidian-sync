@@ -38,7 +38,8 @@ const day = 24 * time.Hour
 // orphanFixture is a real store and blob.FS in temp dirs, with one vault.
 // Blob ages are set on the files by the real clock, as the sweep reads
 // them; the sweep's own clock (when it may run, how long a candidate has
-// waited) is sweep.
+// waited) is sweep. clk is the store's clock (touched_at) and the passes'
+// now; both clocks start at the same time.
 type orphanFixture struct {
 	t       *testing.T
 	st      *store.Store
@@ -50,6 +51,8 @@ type orphanFixture struct {
 	metrics *metrics.Obsync
 	logs    bytes.Buffer
 	next    int
+	// anchorChunk is the chunk id of the anchor blob, once there is one.
+	anchorChunk []byte
 }
 
 func newOrphanFixture(t *testing.T) *orphanFixture {
@@ -66,8 +69,9 @@ func newOrphanFixture(t *testing.T) *orphanFixture {
 		metrics: metrics.NewObsync("test", func(context.Context) (metrics.Stats, error) { return metrics.Stats{}, nil })}
 }
 
-// runner builds a runner over st and blobs with the orphan sweep on, on the
-// fixture's clocks.
+// runner builds a server's runner (long-running, so the orphan sweep is on)
+// over st and blobs, on the fixture's clocks. Its uptime is the time the
+// sweep clock has moved on since it was built.
 func (f *orphanFixture) runner(st jobs.Store, blobs blob.Store) *jobs.Runner {
 	return f.runnerGrace(st, blobs, orphanGrace)
 }
@@ -79,9 +83,33 @@ func (f *orphanFixture) runnerGrace(st jobs.Store, blobs blob.Store, grace time.
 		GCGrace:      grace,
 		ChunkBlobKey: syncsvc.IsBlobKey,
 		Metrics:      f.metrics,
+		LongRunning:  true,
 	}, f.clk.Now, slog.New(slog.NewTextHandler(&f.logs, nil)))
 	jobs.SetSweepClock(r, f.sweep.Now)
+	built := f.sweep.Now()
+	jobs.SetUptime(r, func() time.Duration { return f.sweep.Now().Sub(built) })
 	return r
+}
+
+// synced records a client's activity in st an hour after the sweep clock's
+// time: it touches the anchor's chunk, as an upload or a commit does. The
+// store clock is moved there only for the touch, so the passes' now (and
+// chunk GC) stays put.
+func (f *orphanFixture) synced(st *store.Store) {
+	f.t.Helper()
+	if f.anchorChunk == nil {
+		f.t.Fatal("setup: no anchor chunk to touch")
+	}
+	d := f.sweep.Now().Add(time.Hour).Sub(f.clk.Now())
+	f.clk.Advance(d)
+	defer f.clk.Advance(-d)
+	exists, err := st.TouchChunks(context.Background(), f.vault.ID, [][]byte{f.anchorChunk})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if !exists[0] {
+		f.t.Fatal("setup: the anchor chunk is not in this database")
+	}
 }
 
 func (f *orphanFixture) run(r *jobs.Runner) {
@@ -181,6 +209,7 @@ func (f *orphanFixture) anchor() string {
 	f.t.Helper()
 	key := f.blob(48 * time.Hour)
 	f.row(f.st, key)
+	f.anchorChunk = chunkIDOf(key)
 	f.next++
 	storetest.MustCommit(f.t, f.st, storetest.NewVersion(f.vault.ID, storetest.FileID(byte(f.next)), nil, chunkIDOf(key)))
 	return key
@@ -223,6 +252,7 @@ func TestRunOnceRecordsOrphansBeforeDeletingThem(t *testing.T) {
 	if !strings.Contains(f.logs.String(), `level=INFO msg="found blob files no chunk names; they are deleted a day or more from now" found=1`) {
 		t.Errorf("missing log:\n%s", f.logs.String())
 	}
+	f.synced(f.st)
 
 	f.sweep.Advance(day - time.Minute)
 	f.run(r)
@@ -253,6 +283,7 @@ func TestRunOnceOrphanWaitsTheGracePeriod(t *testing.T) {
 	orphan := f.blob(grace + time.Hour)
 	r := f.runnerGrace(f.st, f.blobs, grace)
 	f.run(r)
+	f.synced(f.st)
 	f.sweep.Advance(day)
 	f.run(r) // sweeps, but the candidate has waited only a day
 	if !f.exists(orphan) {
@@ -335,6 +366,7 @@ func TestRunOnceForgetsCandidateWhoseFileVanished(t *testing.T) {
 	if err := f.blobs.Delete(context.Background(), gone); err != nil {
 		t.Fatal(err)
 	}
+	f.synced(f.st)
 	f.sweep.Advance(day)
 	f.run(r)
 	if len(f.candidates(f.st, gone)) != 0 {
@@ -375,6 +407,7 @@ func TestRunOnceKeepsBlobWhoseRowAppearsAfterTheWalk(t *testing.T) {
 	orphan := f.blob(orphanGrace + time.Hour)
 	r := f.runner(f.st, f.blobs)
 	f.run(r)
+	f.synced(f.st)
 	f.sweep.Advance(day)
 	inserted := false
 	jobs.SetBlobs(r, rowAfterWalk{FS: f.blobs, key: late, onKey: func() { f.row(f.st, late); inserted = true }})
@@ -413,6 +446,7 @@ func TestRunOnceRechecksRowsBeforeDeleting(t *testing.T) {
 	hs := &hookStore{Store: f.st}
 	r := f.runner(hs, f.blobs)
 	f.run(r)
+	f.synced(f.st)
 	f.sweep.Advance(day)
 	hs.onCandidates = func() { f.row(f.st, late); hs.onCandidates = nil }
 	f.run(r)
@@ -452,6 +486,7 @@ func TestRunOnceNewRunnerOnTheSameDatabase(t *testing.T) {
 		t.Fatalf("candidate = %+v, want it re-recorded by the new runner at %v", c, f.sweep.Now())
 	}
 
+	f.synced(f.st)
 	f.sweep.Advance(day)
 	f.run(restarted)
 	if n := f.left([]string{first, second}); n != 0 {
@@ -461,9 +496,8 @@ func TestRunOnceNewRunnerOnTheSameDatabase(t *testing.T) {
 
 // A restore drill: an export (an old copy of the database) started with the
 // environment still pointing at the live blob directory. Blobs uploaded
-// since the copy have no row in it. Running it once, or once a day as
-// one-off processes, deletes nothing; the live server goes on deleting only
-// its own orphans.
+// since the copy have no row in it. A drill server restarted every day
+// deletes nothing; the live server goes on deleting only its own orphans.
 func TestRunOnceOnAnOldCopyOfTheDatabaseDeletesNothing(t *testing.T) {
 	ctx := context.Background()
 	f := newOrphanFixture(t)
@@ -482,6 +516,7 @@ func TestRunOnceOnAnOldCopyOfTheDatabaseDeletesNothing(t *testing.T) {
 		uploaded[i] = f.blob(orphanGrace + time.Hour)
 		f.row(f.st, uploaded[i])
 	}
+	f.synced(f.st) // the live server's clients go on syncing
 
 	exported, err := store.Open(ctx, store.Options{URL: "file:" + copyPath, Now: f.clk.Now})
 	if err != nil {
@@ -490,7 +525,7 @@ func TestRunOnceOnAnOldCopyOfTheDatabaseDeletesNothing(t *testing.T) {
 	t.Cleanup(func() { _ = exported.Close() })
 	for range 3 {
 		f.sweep.Advance(day)
-		f.run(f.runner(exported, f.blobs)) // a one-off drill
+		f.run(f.runner(exported, f.blobs)) // a drill server started that day
 	}
 	if n := f.left(uploaded); n != 3 {
 		t.Fatalf("drills on an old copy of the database deleted %d live blobs", 3-n)
@@ -511,6 +546,239 @@ func TestRunOnceOnAnOldCopyOfTheDatabaseDeletesNothing(t *testing.T) {
 	}
 }
 
+// exportOf copies st's database, as obsync admin export does, and opens the
+// copy on the fixture's store clock.
+func (f *orphanFixture) exportOf(st *store.Store) *store.Store {
+	f.t.Helper()
+	ctx := context.Background()
+	path := filepath.Join(f.t.TempDir(), "meta.db")
+	if err := st.Snapshot(ctx, path); err != nil {
+		f.t.Fatal(err)
+	}
+	exported, err := store.Open(ctx, store.Options{URL: "file:" + path, Now: f.clk.Now})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.t.Cleanup(func() { _ = exported.Close() })
+	return exported
+}
+
+// uploads stores n old blobs with rows in st only, as uploads to the live
+// server after an export.
+func (f *orphanFixture) uploads(st *store.Store, n int) []string {
+	f.t.Helper()
+	keys := f.orphans(n)
+	for _, k := range keys {
+		f.row(st, k)
+	}
+	return keys
+}
+
+const (
+	heldIdleLog   = `level=INFO msg="held back deleting orphaned blobs: no chunk was uploaded or committed in this database since they were found"`
+	heldUptimeLog = `level=INFO msg="held back deleting orphaned blobs: this process has not run for their whole wait"`
+)
+
+// A restore drill server left running for days against the live blob
+// directory, with no client syncing to it. The blobs uploaded since the
+// export have no row in its database, and they wait out their day as its
+// candidates in a process that has run long enough. But nothing touches a
+// chunk in its database after it found them, so it deletes none, and says
+// so once per sweep.
+func TestRunOnceDrillWithoutClientsDeletesNothing(t *testing.T) {
+	f := newOrphanFixture(t)
+	f.anchor()
+	exported := f.exportOf(f.st)
+	uploaded := f.uploads(f.st, 3)
+	f.synced(f.st) // the live server's clients go on syncing
+	drill := f.runner(exported, f.blobs)
+	f.run(drill)
+	if n := f.countCandidates(exported); n != 3 {
+		t.Fatalf("setup: the drill recorded %d candidates, want 3", n)
+	}
+	for i := range 3 {
+		f.sweep.Advance(day) // the drill has run as long as the wait
+		f.logs.Reset()
+		f.run(drill)
+		if n := f.left(uploaded); n != 3 {
+			t.Fatalf("day %d: a drill with no clients deleted %d live blobs", i+1, 3-n)
+		}
+		if got := strings.Count(f.logs.String(), heldIdleLog+" held=3"); got != 1 {
+			t.Fatalf("day %d: %d held-back logs, want 1:\n%s", i+1, got, f.logs.String())
+		}
+	}
+}
+
+// A client syncing to the database after a candidate was recorded is what
+// tells a database in use from a stale copy: the same drill, with a client
+// syncing to it after it found the blobs, deletes them a day later.
+func TestRunOnceDeletesOrphansAfterChunkActivity(t *testing.T) {
+	f := newOrphanFixture(t)
+	f.anchor()
+	exported := f.exportOf(f.st)
+	uploaded := f.uploads(f.st, 3)
+	drill := f.runner(exported, f.blobs)
+	f.run(drill)
+	f.synced(exported)
+	f.sweep.Advance(day)
+	f.run(drill)
+	if n := f.left(uploaded); n != 0 {
+		t.Fatalf("%d of 3 rowless blobs left after chunk activity in the database", n)
+	}
+	if strings.Contains(f.logs.String(), "held back") {
+		t.Errorf("unexpected held-back log:\n%s", f.logs.String())
+	}
+}
+
+// Activity only before a candidate was recorded does not count: the
+// database must have been used since.
+func TestRunOnceChunkActivityBeforeTheCandidateDoesNotCount(t *testing.T) {
+	f := newOrphanFixture(t)
+	f.anchor()
+	exported := f.exportOf(f.st)
+	uploaded := f.uploads(f.st, 3)
+	f.synced(exported)             // an hour from now
+	f.sweep.Advance(2 * time.Hour) // the drill finds the blobs after that
+	drill := f.runner(exported, f.blobs)
+	f.run(drill)
+	f.sweep.Advance(day)
+	f.run(drill)
+	if n := f.left(uploaded); n != 3 {
+		t.Fatalf("activity before the blobs were found let %d be deleted", 3-n)
+	}
+	if !strings.Contains(f.logs.String(), heldIdleLog+" held=3") {
+		t.Errorf("missing held-back log:\n%s", f.logs.String())
+	}
+}
+
+// A forward step of the wall clock (a board without a real-time clock that
+// sets its time after the server started) can make a candidate look a day
+// old in a process that has run for an hour. The runner's own uptime, by the
+// monotonic clock, holds the delete back until it has run for the wait.
+func TestRunOnceForwardClockStepDoesNotShortenTheWait(t *testing.T) {
+	f := newOrphanFixture(t)
+	f.anchor()
+	orphan := f.blob(orphanGrace + time.Hour)
+	r := f.runner(f.st, f.blobs)
+	uptime := time.Hour
+	jobs.SetUptime(r, func() time.Duration { return uptime })
+	f.run(r)
+	f.synced(f.st)
+	f.sweep.Advance(day) // the wall clock jumps a day; the process ran an hour
+	f.run(r)
+	if !f.exists(orphan) {
+		t.Fatal("orphan deleted by a process that has run for an hour")
+	}
+	if !strings.Contains(f.logs.String(), heldUptimeLog+" held=1 wait=24h0m0s") {
+		t.Errorf("missing held-back log:\n%s", f.logs.String())
+	}
+	uptime = day
+	f.sweep.Advance(day)
+	f.run(r)
+	if f.exists(orphan) {
+		t.Fatal("orphan survived a sweep once the process had run for the wait")
+	}
+}
+
+// slowTempSweep is a blob.FS whose first temp sweep takes a minute by the
+// sweep clock, as a walk of a large blob directory does.
+type slowTempSweep struct {
+	*blob.FS
+	once sync.Once
+	slow func()
+}
+
+func (b *slowTempSweep) SweepTemp(ctx context.Context, olderThan time.Duration) (int, error) {
+	b.once.Do(b.slow)
+	return b.FS.SweepTemp(ctx, olderThan)
+}
+
+// A candidate's wait runs from the claim of the sweep that recorded it to
+// the claim of the sweep that deletes it, and claims are a day apart: a slow
+// temp sweep before the record does not push the delete to the day after.
+func TestRunOnceOrphanWaitRunsFromClaimToClaim(t *testing.T) {
+	f := newOrphanFixture(t)
+	f.anchor()
+	orphan := f.blob(orphanGrace + time.Hour)
+	claimed := f.sweep.Now()
+	r := f.runner(f.st, &slowTempSweep{FS: f.blobs, slow: func() { f.sweep.Advance(time.Minute) }})
+	f.run(r)
+	if c := f.candidates(f.st, orphan)[orphan]; !c.FirstSeen.Equal(claimed) {
+		t.Fatalf("candidate first seen %v, want the sweep's claim at %v", c.FirstSeen, claimed)
+	}
+	f.synced(f.st)
+	f.sweep.Advance(day - time.Minute) // exactly a day after the first claim
+	f.run(r)
+	if f.exists(orphan) {
+		t.Fatal("orphan survived the sweep claimed a day after the one that found it")
+	}
+}
+
+// staleTemp writes a blob temp file old enough for the temp sweep and
+// returns its path.
+func (f *orphanFixture) staleTemp() string {
+	f.t.Helper()
+	f.next++
+	path := filepath.Join(f.root, fmt.Sprintf(".tmp-%d", f.next))
+	if err := os.WriteFile(path, []byte("junk"), 0o600); err != nil {
+		f.t.Fatal(err)
+	}
+	old := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(path, old, old); err != nil {
+		f.t.Fatal(err)
+	}
+	return path
+}
+
+// obsync admin maintenance run builds a one-off runner. Each of its passes
+// removes stale temp files, but it neither claims the server's daily sweep
+// nor touches orphan candidates, so running it from cron does not keep the
+// server from reclaiming orphans.
+func TestRunPassOnDemandOnlySweepsTempFiles(t *testing.T) {
+	ctx := context.Background()
+	f := newOrphanFixture(t)
+	f.anchor()
+	orphan := f.blob(orphanGrace + time.Hour)
+	onDemand := func() {
+		t.Helper()
+		r := jobs.New(f.st, f.blobs, jobs.Config{Interval: time.Hour, Retention: config.Retention{TrashDays: 30},
+			GCGrace: orphanGrace, ChunkBlobKey: syncsvc.IsBlobKey}, f.clk.Now, discard())
+		jobs.SetSweepClock(r, f.sweep.Now)
+		jobs.SetUptime(r, func() time.Duration { return 365 * day })
+		stale := f.staleTemp()
+		if _, err := r.RunPass(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(stale); !os.IsNotExist(err) {
+			t.Fatalf("stale temp file survived a pass on demand (err=%v)", err)
+		}
+	}
+	onDemand()
+	if n := f.countCandidates(f.st); n != 0 {
+		t.Fatalf("a pass on demand recorded %d candidates", n)
+	}
+
+	server := f.runner(f.st, f.blobs)
+	f.run(server)
+	c, ok := f.candidates(f.st, orphan)[orphan]
+	if !ok {
+		t.Fatal("the server did not sweep after a pass on demand: the pass claimed its day")
+	}
+	f.synced(f.st)
+
+	f.sweep.Advance(day - time.Hour)
+	onDemand() // cron, the next day
+	onDemand()
+	if got, ok := f.candidates(f.st, orphan)[orphan]; !ok || got != c {
+		t.Fatalf("candidate = %+v (recorded %v) after passes on demand, want %+v", got, ok, c)
+	}
+	f.sweep.Advance(time.Hour)
+	f.run(server)
+	if f.exists(orphan) {
+		t.Fatal("the server did not delete its orphan after passes on demand")
+	}
+}
+
 // One sweep deletes at most the cap and says so at WARN; the rest wait for
 // the next sweep.
 func TestRunOnceCapsOrphanDeletesPerSweep(t *testing.T) {
@@ -520,6 +788,7 @@ func TestRunOnceCapsOrphanDeletesPerSweep(t *testing.T) {
 	r := f.runner(f.st, f.blobs)
 	jobs.SetMaxOrphanDeletes(r, 3)
 	f.run(r)
+	f.synced(f.st)
 	f.sweep.Advance(day)
 	f.run(r)
 	if n := f.left(orphans); n != 2 {
@@ -567,6 +836,7 @@ func TestRunOnceOrphanSweepBatches(t *testing.T) {
 			if got := f.countCandidates(f.st); got != n {
 				t.Fatalf("%d candidates recorded, want %d", got, n)
 			}
+			f.synced(f.st)
 			f.sweep.Advance(day)
 			f.run(r)
 			if left := f.left(orphans); left != 0 {
@@ -617,6 +887,7 @@ func TestRunOnceOrphanLookupErrorDeletesNothing(t *testing.T) {
 			fs := &failingStore{Store: f.st}
 			r := f.runner(fs, f.blobs)
 			f.run(r)
+			f.synced(f.st)
 			fs.failFrom = fs.calls + check.which
 			f.sweep.Advance(day)
 			f.run(r)
@@ -691,6 +962,7 @@ func TestRunOnceOrphanSweepStopsWithItsContext(t *testing.T) {
 			r := f.runner(st, f.blobs)
 			jobs.SetLeaseRenew(r, time.Millisecond)
 			f.run(r)
+			f.synced(f.st)
 			f.sweep.Advance(day)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
@@ -735,6 +1007,7 @@ func TestRunOnceOnlyReclaimsChunkBlobKeys(t *testing.T) {
 	}
 	r := f.runner(f.st, f.blobs)
 	f.run(r)
+	f.synced(f.st)
 	f.sweep.Advance(day)
 	f.run(r)
 	if n := f.left(others); n != len(others) {
@@ -751,10 +1024,12 @@ func TestRunOnceWithoutChunkBlobKeyDoesNotSweepOrphans(t *testing.T) {
 	f := newOrphanFixture(t)
 	f.anchor()
 	orphan := f.blob(orphanGrace + time.Hour)
-	r := jobs.New(f.st, f.blobs, jobs.Config{Interval: time.Hour, Retention: config.Retention{TrashDays: 30}, GCGrace: orphanGrace},
-		f.clk.Now, discard())
+	r := jobs.New(f.st, f.blobs, jobs.Config{Interval: time.Hour, Retention: config.Retention{TrashDays: 30}, GCGrace: orphanGrace,
+		LongRunning: true}, f.clk.Now, discard())
 	jobs.SetSweepClock(r, f.sweep.Now)
+	jobs.SetUptime(r, func() time.Duration { return 365 * day })
 	f.run(r)
+	f.synced(f.st)
 	f.sweep.Advance(day)
 	f.run(r)
 	if !f.exists(orphan) {
@@ -774,6 +1049,7 @@ func TestRunOnceWithoutLeaseKeepsOrphans(t *testing.T) {
 	}
 	r := f.runner(f.st, f.blobs)
 	f.run(r)
+	f.synced(f.st)
 	f.sweep.Advance(day)
 	f.run(r)
 	if !f.exists(orphan) {
@@ -784,18 +1060,21 @@ func TestRunOnceWithoutLeaseKeepsOrphans(t *testing.T) {
 	}
 }
 
-// A pass as of a later time (obsync admin maintenance run --as-of) moves
-// retention and chunk GC on, but neither sweeps early nor ages candidates:
-// the sweep keeps the real clock.
+// A pass as of a later time moves retention and chunk GC on, but neither
+// sweeps early nor ages candidates: the sweep keeps the real clock. (Only
+// obsync admin maintenance run takes --as-of, and it does not sweep orphans
+// at all; this guards the server's runner should its pass clock ever differ.)
 func TestRunOnceAsOfLaterDoesNotHurryTheSweep(t *testing.T) {
 	f := newOrphanFixture(t)
 	f.anchor()
 	orphan := f.blob(orphanGrace + time.Hour)
 	asOf := f.clk.Now()
 	r := jobs.New(f.st, f.blobs, jobs.Config{Interval: time.Hour, Retention: config.Retention{TrashDays: 30},
-		GCGrace: orphanGrace, ChunkBlobKey: syncsvc.IsBlobKey}, func() time.Time { return asOf }, discard())
+		GCGrace: orphanGrace, ChunkBlobKey: syncsvc.IsBlobKey, LongRunning: true}, func() time.Time { return asOf }, discard())
 	jobs.SetSweepClock(r, f.sweep.Now)
+	jobs.SetUptime(r, func() time.Duration { return 365 * day })
 	f.run(r)
+	f.synced(f.st)
 	asOf = asOf.Add(365 * day)
 	f.sweep.Advance(time.Hour)
 	f.run(r)
