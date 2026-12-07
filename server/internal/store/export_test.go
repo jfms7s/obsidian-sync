@@ -64,3 +64,27 @@ func CountRows(tb testing.TB, s *Store, table string) int {
 	}
 	return n
 }
+
+// QueryPlan returns the details of EXPLAIN QUERY PLAN for query, joined by
+// newlines, failing tb if the query fails.
+func QueryPlan(tb testing.TB, s *Store, query string, args ...any) string {
+	tb.Helper()
+	rows, err := s.db.QueryContext(context.Background(), "EXPLAIN QUERY PLAN "+query, args...)
+	if err != nil {
+		tb.Fatalf("explain: %v", err)
+	}
+	defer rows.Close()
+	var plan string
+	for rows.Next() {
+		var id, parent, notUsed int
+		var detail string
+		if err := rows.Scan(&id, &parent, &notUsed, &detail); err != nil {
+			tb.Fatalf("explain: %v", err)
+		}
+		plan += detail + "\n"
+	}
+	if err := rows.Err(); err != nil {
+		tb.Fatalf("explain: %v", err)
+	}
+	return plan
+}

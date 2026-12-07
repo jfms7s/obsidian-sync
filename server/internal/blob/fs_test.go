@@ -162,6 +162,88 @@ func TestNewFSDoesNotSweep(t *testing.T) {
 	}
 }
 
+// WalkKeys reports blobs last written before the cutoff by key, and nothing
+// else: not temp files, not young blobs, not files whose path is no key.
+func TestWalkKeysReportsOnlyOldBlobs(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	s, _, _ := tempLayout(t, root) // v1/ab/abcd backdated 2h, plus temp files
+	if err := s.Put(ctx, "v1/cd/young", bytes.NewReader([]byte("young"))); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-2 * time.Hour)
+	for _, name := range []string{"Not-A-Key.txt", "lost+found/x"} {
+		p := filepath.Join(root, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(p, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var got []string
+	if err := s.WalkKeys(ctx, time.Hour, func(key string) error {
+		got = append(got, key)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0] != "v1/ab/abcd" {
+		t.Fatalf("keys = %v, want [v1/ab/abcd]", got)
+	}
+}
+
+// fn may delete what it is given while the walk goes on, and its error ends
+// the walk.
+func TestWalkKeysStopsOnCallbackError(t *testing.T) {
+	ctx := context.Background()
+	s, err := blob.NewFS(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"a/one", "a/two", "b/three"} {
+		if err := s.Put(ctx, k, bytes.NewReader([]byte("x"))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stop := errors.New("stop")
+	calls := 0
+	err = s.WalkKeys(ctx, -time.Hour, func(key string) error { // every blob is "old"
+		calls++
+		if err := s.Delete(ctx, key); err != nil {
+			t.Fatal(err)
+		}
+		if calls == 2 {
+			return stop
+		}
+		return nil
+	})
+	if !errors.Is(err, stop) {
+		t.Fatalf("err = %v, want the callback's", err)
+	}
+	if calls != 2 {
+		t.Fatalf("%d calls, want 2", calls)
+	}
+}
+
+func TestWalkKeysStopsWhenContextEnds(t *testing.T) {
+	root := t.TempDir()
+	s, _, _ := tempLayout(t, root)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := s.WalkKeys(ctx, time.Hour, func(key string) error {
+		t.Fatalf("called with %s after cancellation", key)
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+}
+
 type errReader struct{}
 
 func (errReader) Read([]byte) (int, error) { return 0, errors.New("connection reset") }

@@ -2,6 +2,8 @@ package store_test
 
 import (
 	"bytes"
+	"encoding/hex"
+	"strings"
 	"testing"
 	"time"
 
@@ -368,5 +370,63 @@ func TestDeleteDeadChunksBatch(t *testing.T) {
 	}
 	if again, err := st.DeleteDeadChunks(ctx, dead, cutoff); err != nil || len(again) != 0 {
 		t.Fatalf("second delete = %d, err %v; want none", len(again), err)
+	}
+}
+
+func TestBlobKeysExist(t *testing.T) {
+	st, _ := storetest.New(t)
+	u := storetest.SeedUser(t, st, "alice")
+	v := storetest.SeedVault(t, st, u.ID)
+	if got, err := st.BlobKeysExist(ctx, nil); err != nil || len(got) != 0 {
+		t.Fatalf("no keys: %v, err %v", got, err)
+	}
+	// More keys than one query takes, with a known one in each batch.
+	var keys []string
+	want := map[string]bool{}
+	for i := 0; i < 1200; i++ {
+		id := make([]byte, 32)
+		id[0], id[1] = byte(i>>8), byte(i)
+		key := "test/" + hex.EncodeToString(id)
+		keys = append(keys, key)
+		if i%400 == 7 {
+			storetest.SeedChunk(t, st, v.ID, id, 1)
+			want[key] = true
+		}
+	}
+	keys = append(keys, keys[7]) // a duplicate key is fine
+	got, err := st.BlobKeysExist(ctx, keys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != len(want) {
+		t.Fatalf("found %d keys, want %d: %v", len(got), len(want), got)
+	}
+	for k := range want {
+		if !got[k] {
+			t.Errorf("key %s not found", k)
+		}
+	}
+}
+
+// The orphan sweep checks every blob in the tree, so the lookup by blob key
+// must use an index rather than scan chunks once per batch.
+func TestBlobKeyLookupUsesIndex(t *testing.T) {
+	st, _ := storetest.New(t)
+	plan := store.QueryPlan(t, st, `SELECT blob_key FROM chunks WHERE blob_key IN (?, ?)`, "a", "b")
+	if !strings.Contains(plan, "chunks_blob_key") {
+		t.Fatalf("query plan does not use chunks_blob_key:\n%s", plan)
+	}
+}
+
+func TestHasChunks(t *testing.T) {
+	st, _ := storetest.New(t)
+	if has, err := st.HasChunks(ctx); err != nil || has {
+		t.Fatalf("empty store: has=%v err=%v", has, err)
+	}
+	u := storetest.SeedUser(t, st, "alice")
+	v := storetest.SeedVault(t, st, u.ID)
+	storetest.SeedChunk(t, st, v.ID, storetest.ChunkID(1), 1)
+	if has, err := st.HasChunks(ctx); err != nil || !has {
+		t.Fatalf("one chunk: has=%v err=%v", has, err)
 	}
 }
