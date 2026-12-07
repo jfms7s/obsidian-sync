@@ -155,9 +155,9 @@ func (s *Service) spendAttempt(ctx context.Context, userID string) (store.TOTPSt
 	if err != nil {
 		return store.TOTPState{}, "", fmt.Errorf("look up user: %w", err)
 	}
-	key := limiterKey(user.Username)
-	if ok, wait := s.limiter.TakeWait(key); !ok {
-		return store.TOTPState{}, "", &RateLimitedError{RetryAfter: wait}
+	key, err := s.takeAttempt(ctx, user.Username)
+	if err != nil {
+		return store.TOTPState{}, "", err
 	}
 	st, err := s.st.TOTP(ctx, userID)
 	if err != nil {

@@ -1,14 +1,16 @@
 package auth
 
 import (
+	"context"
 	"time"
 
 	"github.com/jfms7s/obsidian-sync/server/internal/ratelimit"
 )
 
-// LoginLimiter is a token bucket per key (a lowercased username): Burst
-// attempts, refilled at one attempt per Refill. Every attempt takes a token
-// before the password is checked; a successful login resets the bucket.
+// LoginLimiter is a token bucket per key: Burst attempts, refilled at one
+// attempt per Refill. The Service keeps two (see Options): one keyed by
+// username and client address, one by username alone. Every attempt takes a
+// token before the password is checked.
 //
 // At most maxTrackedKeys buckets are tracked; see ratelimit.Limiter for how
 // the cap is kept without ever evicting a bucket that is still restricting
@@ -58,6 +60,12 @@ func (ll *LoginLimiter) TakeWait(key string) (bool, time.Duration) {
 	return ll.l.Take(key)
 }
 
+// wait reports how long until key has an attempt, without spending one.
+func (ll *LoginLimiter) wait(key string) time.Duration { return ll.l.Wait(key) }
+
+// refund gives back an attempt taken from key but not used.
+func (ll *LoginLimiter) refund(key string) { ll.l.Refund(key) }
+
 // RateLimitedError is ErrRateLimited for a username whose attempt budget is
 // spent, with the wait until its next attempt. errors.Is(err,
 // ErrRateLimited) holds for it.
@@ -65,3 +73,26 @@ type RateLimitedError struct{ RetryAfter time.Duration }
 
 func (e *RateLimitedError) Error() string { return ErrRateLimited.Error() }
 func (e *RateLimitedError) Unwrap() error { return ErrRateLimited }
+
+// LocalClient is the client address key of a password attempt whose context
+// carries none: the admin CLI and other in-process callers. They share one
+// bucket per username, so an attempt is never let through unlimited for
+// lack of an address. Real keys are IP addresses or prefixes, never this.
+const LocalClient = "local"
+
+type clientAddrKey struct{}
+
+// WithClientAddr returns ctx carrying addr, the caller's client address key
+// (clientip.Resolver.Key: an IPv4 address, or an IPv6 /56), for the login
+// limiter. The API sets it for login and for authenticated requests.
+func WithClientAddr(ctx context.Context, addr string) context.Context {
+	return context.WithValue(ctx, clientAddrKey{}, addr)
+}
+
+// clientAddr is ctx's client address key, LocalClient if it has none.
+func clientAddr(ctx context.Context) string {
+	if addr, _ := ctx.Value(clientAddrKey{}).(string); addr != "" {
+		return addr
+	}
+	return LocalClient
+}

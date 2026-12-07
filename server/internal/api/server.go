@@ -169,7 +169,9 @@ func (h *handlers) authed(next authedHandler) http.HandlerFunc {
 				return
 			}
 		}
-		next(w, r, sess)
+		// Handlers that re-check the account password (key bundle, second
+		// factor) spend from the login budget of this client address.
+		next(w, r.WithContext(h.withClientAddr(r)), sess)
 	}
 }
 
