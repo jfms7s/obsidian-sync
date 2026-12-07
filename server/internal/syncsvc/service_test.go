@@ -25,6 +25,7 @@ var ctx = context.Background()
 
 type fixture struct {
 	svc     *syncsvc.Service
+	limits  syncsvc.Limits
 	st      *store.Store
 	bus     *bus.Memory
 	blobDir string
@@ -44,8 +45,9 @@ func newFixture(t *testing.T) *fixture {
 	user := storetest.SeedUser(t, st, "alice")
 	vault := storetest.SeedVault(t, st, user.ID)
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	svc := syncsvc.New(st, vaultsvc.New(st, nil), blobs, b, syncsvc.Limits{MaxFileSizeBytes: 64 << 20}, log)
-	return &fixture{svc: svc, st: st, bus: b, blobDir: dir, user: user, vault: vault}
+	limits := syncsvc.Limits{MaxFileSizeBytes: 64 << 20}
+	svc := syncsvc.New(st, vaultsvc.New(st, nil), blobs, b, limits, log)
+	return &fixture{svc: svc, limits: limits, st: st, bus: b, blobDir: dir, user: user, vault: vault}
 }
 
 func (f *fixture) put(t *testing.T, id []byte, data string) {
@@ -331,9 +333,9 @@ func TestChunksExistBatchSize(t *testing.T) {
 // validateCommit's bounds hold at their exact values: a field at its limit
 // passes (on to the store), one past it is refused.
 func TestCommitFieldBounds(t *testing.T) {
-	const maxFileSize = 64 << 20 // the fixture's MaxFileSizeBytes
-	maxChunks := maxFileSize/syncsvc.ChunkSize + 1
 	f := newFixture(t)
+	maxFileSize := f.limits.MaxFileSizeBytes
+	maxChunks := int(maxFileSize/syncsvc.ChunkSize) + 1
 	head := version(0, nil)
 	head.FileID = ids.Bytes(32)
 	if results, _, err := f.svc.Commit(ctx, f.user.ID, "d", f.vault.ID, []store.Version{head}); err != nil || results[0].Err != nil {
