@@ -93,7 +93,7 @@ Put a reverse proxy with TLS in front of it (the compose example's `Caddyfile` i
 | `admin user totp disable --username NAME` | Turns two-step sign-in off, for a user who lost the authenticator and the recovery codes. Signed-in devices stay signed in |
 | `admin device list --username NAME` | Lists the account's devices, when they were last seen and whether they are revoked |
 | `admin device revoke --username NAME (--id DEVICE_ID \| --all)` | Signs one device, or all of them, out for good |
-| `admin maintenance run [--as-of TIME]` | Runs one pass of history pruning, trash purge and chunk cleanup now, or as if the time were `TIME` (RFC 3339, e.g. `2027-01-31T00:00:00Z`). The server runs the same pass every `OBSYNC_JOBS_INTERVAL_MINUTES` under a lease; while its pass (or an export) runs, this one is refused and says until when the lease holds |
+| `admin maintenance run [--as-of TIME]` | Runs one pass of history pruning, trash purge and chunk cleanup now, or as if the time were `TIME` (RFC 3339, e.g. `2027-01-31T00:00:00Z`), then sweeps the blob directory: stale temp files, and blob files that no chunk names and that were written more than `OBSYNC_GC_GRACE_HOURS` ago by the real clock (at most 10,000 per pass). The server runs the same pass every `OBSYNC_JOBS_INTERVAL_MINUTES` under a lease, sweeping on its first pass and then once a day; while its pass (or an export) runs, this one is refused and says until when the lease holds |
 | `admin user delete --username NAME --yes` | Deletes the account with all its vaults and their history. Without `--yes` it only says what it would delete. It cannot be undone |
 | `admin export --out DIR [--copy] [--wait 2m]` | Writes a backup the server can start from, while the server runs (see [Backups](#backups)) |
 | `admin export --prune DIR --keep N` | Removes all but the newest `N` exports in `DIR` (only folders with a `MANIFEST.json`) |
@@ -129,7 +129,7 @@ Settings come from environment variables (or a YAML file named by `OBSYNC_CONFIG
 | `OBSYNC_HISTORY_DAYS` | 30 | Days a replaced version is kept (0: no age limit) |
 | `OBSYNC_HISTORY_MAX_VERSIONS` | 0 | Versions kept per file (0: no limit) |
 | `OBSYNC_TRASH_DAYS` | 30 | Days a deleted file can be restored |
-| `OBSYNC_GC_GRACE_HOURS` | 24 | How old an unused chunk must be before it is removed |
+| `OBSYNC_GC_GRACE_HOURS` | 24 | How old an unused chunk, or a blob file no chunk names, must be before it is removed |
 | `OBSYNC_JOBS_INTERVAL_MINUTES` | 60 | How often history pruning and chunk cleanup run |
 | `OBSYNC_LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error` |
 | `OBSYNC_RATE_LIMIT_DEVICE_RPS`, `_BURST`, `OBSYNC_RATE_LIMIT_IP_RPS`, `_BURST` | 100 / 1000, 1 / 10 | Request limits per device and per address (0 turns one off) |

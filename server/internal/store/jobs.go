@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -321,4 +322,54 @@ func (s *Store) DeleteDeadChunks(ctx context.Context, cs []DeadChunk, touchedBef
 		return nil, err
 	}
 	return deleted, nil
+}
+
+// blobKeyBatch is how many keys one BlobKeysExist query looks up.
+const blobKeyBatch = 500
+
+// BlobKeysExist reports which of keys some chunk row names as its blob,
+// committed or not; keys with no row are absent from the map. It queries
+// blobKeyBatch keys at a time.
+func (s *Store) BlobKeysExist(ctx context.Context, keys []string) (map[string]bool, error) {
+	found := make(map[string]bool)
+	for len(keys) > 0 {
+		n := min(len(keys), blobKeyBatch)
+		batch := keys[:n]
+		keys = keys[n:]
+		args := make([]any, len(batch))
+		for i, k := range batch {
+			args[i] = k
+		}
+		marks := strings.TrimSuffix(strings.Repeat("?, ", len(batch)), ", ")
+		//nolint:gosec // G202: only placeholders are concatenated; the keys are bound as arguments
+		rows, err := s.db.QueryContext(ctx, `SELECT blob_key FROM chunks WHERE blob_key IN (`+marks+`)`, args...)
+		if err != nil {
+			return nil, fmt.Errorf("look up blob keys: %w", err)
+		}
+		for rows.Next() {
+			var k string
+			if err := rows.Scan(&k); err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("scan blob key: %w", err)
+			}
+			found[k] = true
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("look up blob keys: %w", err)
+		}
+		if err := rows.Close(); err != nil {
+			return nil, err
+		}
+	}
+	return found, nil
+}
+
+// HasChunks reports whether any chunk row exists.
+func (s *Store) HasChunks(ctx context.Context) (bool, error) {
+	var has bool
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM chunks)`).Scan(&has); err != nil {
+		return false, fmt.Errorf("any chunks: %w", err)
+	}
+	return has, nil
 }

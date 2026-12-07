@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"regexp"
 
 	"github.com/jfms7s/obsidian-sync/server/internal/apperr"
 	"github.com/jfms7s/obsidian-sync/server/internal/blob"
@@ -387,10 +388,22 @@ func (s *Service) deleteBlob(ctx context.Context, key string) {
 	}
 }
 
-// blobKey is unique per upload: <vault>/<2 hex>/<32 hex>.
+// blobKey is unique per upload: <vault>/<2 hex>/<32 hex>. A key is never
+// reused, so a chunk row can only ever name a blob that the same PutChunk
+// wrote moments before; the maintenance runner's orphaned-blob sweep relies
+// on this.
 func blobKey(vaultID string) string {
 	h := hex.EncodeToString(ids.Bytes(16))
 	return vaultID + "/" + h[:2] + "/" + h
+}
+
+var blobKeyShape = regexp.MustCompile(`^[0-9a-f]{32}/([0-9a-f]{2})/([0-9a-f]{32})$`)
+
+// IsBlobKey reports whether key has the shape blobKey gives chunk blobs, so
+// the maintenance runner reclaims only files this package could have written.
+func IsBlobKey(key string) bool {
+	m := blobKeyShape.FindStringSubmatch(key)
+	return m != nil && m[1] == m[2][:2]
 }
 
 func clampLimit(n, def, maxN int) int {

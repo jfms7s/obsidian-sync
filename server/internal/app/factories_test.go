@@ -47,3 +47,15 @@ func TestOpenBus(t *testing.T) {
 		t.Fatal("cluster mode has no bus yet and must be an error")
 	}
 }
+
+// serve and obsync admin maintenance run both reclaim orphaned blobs, which
+// the runner does only when it knows the chunk blob key shape.
+func TestJobsConfigEnablesOrphanSweep(t *testing.T) {
+	jc := app.JobsConfig(config.Defaults())
+	if jc.ChunkBlobKey == nil {
+		t.Fatal("JobsConfig leaves ChunkBlobKey nil: orphaned blobs are never reclaimed")
+	}
+	if jc.ChunkBlobKey("test/abcd") {
+		t.Fatal("ChunkBlobKey accepts a key the upload path never writes")
+	}
+}

@@ -48,7 +48,64 @@ func NewFS(root string) (*FS, error) {
 // root itself is an error; unreadable subtrees and failed removals are skipped.
 func (f *FS) SweepTemp(ctx context.Context, olderThan time.Duration) (removed int, err error) {
 	cutoff := time.Now().Add(-olderThan)
-	err = filepath.WalkDir(f.root, func(p string, d fs.DirEntry, err error) error {
+	err = f.walkFiles(ctx, func(p string, d fs.DirEntry) error {
+		if !strings.HasPrefix(d.Name(), tempPrefix) {
+			return nil
+		}
+		if info, err := d.Info(); err == nil && info.ModTime().Before(cutoff) {
+			// Removing by path during the walk is safe: only the server user can
+			// write the blob tree (created 0750; by default under the 0700 data
+			// dir), so nothing else can swap a path under it.
+			if os.Remove(p) == nil {
+				removed++
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return removed, fmt.Errorf("sweep blob temp files: %w", err)
+	}
+	return removed, nil
+}
+
+// WalkKeys calls fn with the key of each blob whose file was last modified
+// more than olderThan ago. Temp files and files whose path is not a valid key
+// are skipped. A blob's modification time is when its Put last wrote to it
+// (the rename that publishes it keeps it). fn may delete the key it is given
+// or keys it was given before; the walk ends with fn's error if it returns
+// one. Like SweepTemp it is O(blobs) and stops with ctx's error when ctx
+// ends; unreadable subtrees are skipped.
+func (f *FS) WalkKeys(ctx context.Context, olderThan time.Duration, fn func(key string) error) error {
+	cutoff := time.Now().Add(-olderThan)
+	err := f.walkFiles(ctx, func(p string, d fs.DirEntry) error {
+		if strings.HasPrefix(d.Name(), tempPrefix) {
+			return nil
+		}
+		rel, err := filepath.Rel(f.root, p)
+		if err != nil {
+			return nil
+		}
+		key := filepath.ToSlash(rel)
+		if !ValidKey(key) {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil || !info.ModTime().Before(cutoff) {
+			return nil // gone since the directory was read, or young
+		}
+		return fn(key)
+	})
+	if err != nil {
+		return fmt.Errorf("walk blob keys: %w", err)
+	}
+	return nil
+}
+
+// walkFiles calls fn for each regular file under root, stopping with ctx's
+// error when ctx ends or with fn's error. Only failure to read the root
+// itself is an error; unreadable subtrees are skipped.
+func (f *FS) walkFiles(ctx context.Context, fn func(p string, d fs.DirEntry) error) error {
+	return filepath.WalkDir(f.root, func(p string, d fs.DirEntry, err error) error {
 		if cerr := ctx.Err(); cerr != nil {
 			return cerr
 		}
@@ -61,21 +118,11 @@ func (f *FS) SweepTemp(ctx context.Context, olderThan time.Duration) (removed in
 			}
 			return nil
 		}
-		if !d.Type().IsRegular() || !strings.HasPrefix(d.Name(), tempPrefix) {
+		if !d.Type().IsRegular() {
 			return nil
 		}
-		if info, err := d.Info(); err == nil && info.ModTime().Before(cutoff) {
-			//nolint:gosec // G122: only the server user can write the blob tree (created 0750; by default under the 0700 data dir), so nothing else can swap a path during the walk
-			if os.Remove(p) == nil {
-				removed++
-			}
-		}
-		return nil
+		return fn(p, d)
 	})
-	if err != nil {
-		return removed, fmt.Errorf("sweep blob temp files: %w", err)
-	}
-	return removed, nil
 }
 
 func (f *FS) path(key string) (string, error) {

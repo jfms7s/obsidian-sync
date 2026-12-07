@@ -189,7 +189,8 @@ func OpenStore(ctx context.Context, cfg config.Config) (*store.Store, error) {
 // JobsConfig is the maintenance runner's configuration, for serve and for
 // obsync admin maintenance run alike.
 func JobsConfig(cfg config.Config) jobs.Config {
-	return jobs.Config{Interval: cfg.JobsInterval(), Retention: cfg.Retention, GCGrace: cfg.GCGrace()}
+	return jobs.Config{Interval: cfg.JobsInterval(), Retention: cfg.Retention, GCGrace: cfg.GCGrace(),
+		ChunkBlobKey: syncsvc.IsBlobKey}
 }
 
 // OpenBlobs builds the configured blob store. Every command that touches
