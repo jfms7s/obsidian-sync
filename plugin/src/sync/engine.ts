@@ -167,7 +167,11 @@ export class SyncEngine {
   /** The text of the vault's .obsyncignore as last read (null: no such file; undefined: not read yet). */
   private vaultIgnoreText: string | null | undefined = undefined;
   private vaultIgnore: ParsedIgnoreFile = { globs: [], rejected: [] };
-  /** The server's .obsyncignore was looked for before this engine's first pull (a device that never pulled). */
+  /**
+   * The server's .obsyncignore was looked for before this engine's first
+   * pull (a device that never pulled). With onlyFolders: the rules are the
+   * server's head as last fetched (false while a fetch is under way or after it failed).
+   */
   private vaultIgnoreFetched = false;
   /** Settings files from other devices written in this cycle, and by which devices: one notice at its end. */
   private settingsApplied = { files: 0, devices: new Set<string>() };
@@ -226,12 +230,16 @@ export class SyncEngine {
    * With onlyFolders the file is outside the whitelist and never on disk:
    * its text is the server's head instead, and any failure to fetch it
    * fails the cycle, which is retried: rules kept from before (none, at
-   * start) could let through what the file ignores.
+   * start) could let through what the file ignores. Until a fetch succeeds
+   * the next cycle fetches again: the version that called for it (pull's
+   * or reconcile's) may already be recorded as applied by then.
    */
   private async loadVaultIgnore(): Promise<void> {
     let text: string | null;
     if (this.opts.onlyFolders) {
+      this.vaultIgnoreFetched = false;
       text = await fetchVaultIgnoreText(this.ctx);
+      this.vaultIgnoreFetched = true;
     } else {
       let data: Uint8Array | null;
       try {
@@ -269,16 +277,14 @@ export class SyncEngine {
   /**
    * Before every cycle: the vault's .obsyncignore as it is on disk now and,
    * on a device that never pulled, as the server has it, before anything else arrives.
-   * With onlyFolders: the server's head once per engine start (each cycle
-   * until a fetch succeeds); pull fetches
-   * it again whenever a new version of the file arrives.
+   * With onlyFolders: the server's head once per engine start, and again
+   * after any failed fetch (each cycle until one succeeds); pull and
+   * reconcile fetch it again whenever they apply a new version of the file.
    */
   private async prepareVaultIgnore(): Promise<void> {
     this.ctx.vaultIgnoreFileId ??= toHex(await fileIdFor(this.ctx.ring.namingKey, VAULT_IGNORE_FILE));
     if (this.opts.onlyFolders) {
-      if (this.vaultIgnoreFetched) return;
-      await this.loadVaultIgnore();
-      this.vaultIgnoreFetched = true;
+      if (!this.vaultIgnoreFetched) await this.loadVaultIgnore();
       return;
     }
     await this.loadVaultIgnore();
