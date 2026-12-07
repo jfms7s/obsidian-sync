@@ -513,12 +513,13 @@ func TestRunOnceCapsGCBatches(t *testing.T) {
 }
 
 // Walking the whole blob tree every pass is wasted work: the temp sweep runs
-// on the first pass and then at most once a day.
+// on the first pass and then at most once a day, by the sweep's clock.
 func TestRunOnceSweepsTempFilesAtMostDaily(t *testing.T) {
 	st, clk := storetest.New(t)
 	fsBlobs, _ := blob.NewFS(t.TempDir())
 	blobs := &recordingBlobs{Store: fsBlobs}
 	r := jobs.New(st, blobs, jobs.Config{Interval: time.Hour, GCGrace: time.Hour}, clk.Now, discard())
+	jobs.SetSweepClock(r, clk.Now)
 	sweeps := func() int {
 		n := 0
 		for _, c := range blobs.calls {

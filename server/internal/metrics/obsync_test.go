@@ -42,6 +42,7 @@ func TestObsyncMetricNames(t *testing.T) {
 		`obsync_maintenance_runs_total{result="ok"} 0`, `obsync_maintenance_runs_total{result="failed"} 0`, `obsync_maintenance_runs_total{result="skipped_lease"} 0`,
 		"obsync_maintenance_last_success_timestamp_seconds 0", "obsync_maintenance_versions_pruned_total 0",
 		"obsync_maintenance_files_purged_total 0", "obsync_maintenance_chunks_deleted_total 0",
+		"obsync_maintenance_orphan_blobs_deleted_total 0",
 		"obsync_users 3", "obsync_vaults 4", "obsync_devices_active 5", "obsync_storage_used_bytes 6",
 		"obsync_go_goroutines ", "obsync_go_heap_inuse_bytes ", "obsync_scrape_errors_total 0",
 	} {
@@ -65,6 +66,7 @@ func TestObsyncEvents(t *testing.T) {
 	o.Login(metrics.LoginLocked)
 	o.MaintenanceSkipped()
 	o.MaintenanceDone(time.Unix(1_700_000_000, 500_000_000), 3, 2, 1)
+	o.OrphanBlobsDeleted(4)
 	got := scrapeObsync(t, o)
 	for _, want := range []string{
 		"obsync_websocket_connections 1", `obsync_commits_total{result="conflict"} 1`, "obsync_chunk_uploads_total 2",
@@ -72,7 +74,8 @@ func TestObsyncEvents(t *testing.T) {
 		`obsync_rate_limited_total{limiter="login"} 1`, `obsync_logins_total{result="locked"} 1`,
 		`obsync_maintenance_runs_total{result="skipped_lease"} 1`, `obsync_maintenance_runs_total{result="ok"} 1`,
 		"obsync_maintenance_last_success_timestamp_seconds 1.7000000005e+09", "obsync_maintenance_versions_pruned_total 3",
-		"obsync_maintenance_files_purged_total 2", "obsync_maintenance_chunks_deleted_total 1", "obsync_scrape_errors_total 1",
+		"obsync_maintenance_files_purged_total 2", "obsync_maintenance_chunks_deleted_total 1", "obsync_maintenance_orphan_blobs_deleted_total 4",
+		"obsync_scrape_errors_total 1",
 	} {
 		if !strings.Contains(got, "\n"+want+"\n") {
 			t.Errorf("missing %q in:\n%s", want, got)

@@ -27,8 +27,8 @@ func TestMigrateIsIdempotent(t *testing.T) {
 	if err := st.Migrate(context.Background()); err != nil {
 		t.Fatalf("second migrate: %v", err)
 	}
-	if n := store.AppliedMigrations(t, st); n != 3 {
-		t.Fatalf("applied migrations = %d, want 3", n)
+	if n := store.AppliedMigrations(t, st); n != 4 {
+		t.Fatalf("applied migrations = %d, want 4", n)
 	}
 }
 
@@ -61,8 +61,8 @@ func TestMigrateConcurrently(t *testing.T) {
 				t.Fatalf("round %d: migrate %d: %v", i, j, err)
 			}
 		}
-		if n := store.AppliedMigrations(t, stores[0]); n != 3 {
-			t.Fatalf("applied migrations = %d, want 3", n)
+		if n := store.AppliedMigrations(t, stores[0]); n != 4 {
+			t.Fatalf("applied migrations = %d, want 4", n)
 		}
 	}
 }
