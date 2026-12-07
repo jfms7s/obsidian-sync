@@ -344,6 +344,13 @@ func maintenanceRun(ctx context.Context, args []string, d Deps) error {
 	fmt.Fprintf(d.Stdout, "maintenance as of %s: %s pruned, %s purged from the trash, %s deleted\n",
 		asOf.UTC().Format(time.RFC3339), plural(rep.VersionsPruned, "version"), plural(rep.FilesPurged, "file"),
 		plural(rep.ChunksDeleted, "chunk"))
+	// This process never deletes orphaned blobs: only a runner that recorded
+	// one a day earlier does (see jobs.Runner). What it found is worth saying,
+	// though: many at once suggests the database is not this blob directory's.
+	if rep.OrphansFound > 0 {
+		fmt.Fprintf(d.Stdout, "found %s that no chunk names; the server deletes them a day or more from now if none does by then\n",
+			plural(rep.OrphansFound, "blob file"))
+	}
 	return nil
 }
 

@@ -324,7 +324,7 @@ func (s *Store) DeleteDeadChunks(ctx context.Context, cs []DeadChunk, touchedBef
 	return deleted, nil
 }
 
-// blobKeyBatch is how many keys one BlobKeysExist query looks up.
+// blobKeyBatch is how many keys one query by blob key looks up.
 const blobKeyBatch = 500
 
 // BlobKeysExist reports which of keys some chunk row names as its blob,
@@ -332,37 +332,54 @@ const blobKeyBatch = 500
 // blobKeyBatch keys at a time.
 func (s *Store) BlobKeysExist(ctx context.Context, keys []string) (map[string]bool, error) {
 	found := make(map[string]bool)
-	for len(keys) > 0 {
-		n := min(len(keys), blobKeyBatch)
-		batch := keys[:n]
-		keys = keys[n:]
-		args := make([]any, len(batch))
-		for i, k := range batch {
-			args[i] = k
+	err := s.queryByKeys(ctx, `SELECT blob_key FROM chunks WHERE blob_key IN `, keys, func(rows *sql.Rows) error {
+		var k string
+		if err := rows.Scan(&k); err != nil {
+			return err
 		}
-		marks := strings.TrimSuffix(strings.Repeat("?, ", len(batch)), ", ")
-		//nolint:gosec // G202: only placeholders are concatenated; the keys are bound as arguments
-		rows, err := s.db.QueryContext(ctx, `SELECT blob_key FROM chunks WHERE blob_key IN (`+marks+`)`, args...)
-		if err != nil {
-			return nil, fmt.Errorf("look up blob keys: %w", err)
-		}
-		for rows.Next() {
-			var k string
-			if err := rows.Scan(&k); err != nil {
-				rows.Close()
-				return nil, fmt.Errorf("scan blob key: %w", err)
-			}
-			found[k] = true
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return nil, fmt.Errorf("look up blob keys: %w", err)
-		}
-		if err := rows.Close(); err != nil {
-			return nil, err
-		}
+		found[k] = true
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("look up blob keys: %w", err)
 	}
 	return found, nil
+}
+
+// queryByKeys runs query, which ends in "IN ", with a placeholder list for
+// keys appended, blobKeyBatch keys at a time, and calls scan for each row.
+func (s *Store) queryByKeys(ctx context.Context, query string, keys []string, scan func(*sql.Rows) error) error {
+	return inKeyBatches(keys, func(marks string, args []any) error {
+		rows, err := s.db.QueryContext(ctx, query+marks, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			if err := scan(rows); err != nil {
+				return err
+			}
+		}
+		return rows.Err()
+	})
+}
+
+// inKeyBatches calls fn with keys blobKeyBatch at a time, as query arguments
+// and the matching "(?, ?, …)" placeholder list. Only placeholders are ever
+// put into SQL text; the keys are bound as arguments.
+func inKeyBatches(keys []string, fn func(marks string, args []any) error) error {
+	for len(keys) > 0 {
+		n := min(len(keys), blobKeyBatch)
+		args := make([]any, n)
+		for i, k := range keys[:n] {
+			args[i] = k
+		}
+		keys = keys[n:]
+		if err := fn("("+strings.TrimSuffix(strings.Repeat("?, ", n), ", ")+")", args); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // HasChunks reports whether any chunk row exists.
