@@ -2,7 +2,7 @@
 // them arrives, leaves, or is deleted on its account, on either side.
 import { afterAll, beforeAll, describe, expect, inject, it, vi } from 'vitest';
 import { fileIdFor } from '../../src/crypto/objects';
-import { equalBytes } from '../../src/util/bytes';
+import { equalBytes, toHex } from '../../src/util/bytes';
 import { makeClient, settle } from '../helpers/client';
 import { files, newUser, text, type User } from '../helpers/fixture';
 import { startServer, type TestServer } from '../helpers/server';
@@ -140,6 +140,25 @@ describe('the vault ignore file on a device that syncs only some folders', () =>
     expect(files(b.adapter)['mimir/private/x.md']).toBe('private\n');
     expect(files(b.adapter)[IGNORE]).toBeUndefined();
     expect(files(a.adapter)[IGNORE]).toBe('');
+  });
+
+  it('follows a new version of the vault ignore file that reconcile, not pull, applies', async () => {
+    const { a, b } = await ruled();
+    expect(files(b.adapter)['mimir/private/x.md']).toBeUndefined();
+    await a.adapter.write(IGNORE, text(''));
+    await settle([a]);
+    // b's cursor is moved past the rules change, so pull never pages it:
+    // only reconcile's heads step can bring the new version.
+    const { vaultSeq } = await b.api.changes(b.vaultId, 0);
+    await b.state.setCursorAndAnchor(vaultSeq, null);
+    b.engine.requestReconcile();
+    await settle([a, b]);
+    const ignoreId = await fileIdFor(b.ring.namingKey, IGNORE);
+    const [head] = await b.api.history(b.vaultId, ignoreId);
+    expect((await b.state.getFile(toHex(ignoreId)))?.versionId).toBe(toHex(head!.versionId));
+    // Without a restart: the engine took the new rules.
+    expect(files(b.adapter)['mimir/private/x.md']).toBe('private\n');
+    expect(files(b.adapter)[IGNORE]).toBeUndefined();
   });
 
   it('drops the rules when the vault ignore file is deleted', async () => {
