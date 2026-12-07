@@ -187,3 +187,5 @@ jobs:
         with:
           persist-credentials: false
       - run: scripts/check-release-version_test.sh
+      - run: scripts/check-release-on-main_test.sh
+      - run: scripts/latest-release-tag_test.sh

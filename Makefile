@@ -81,6 +81,8 @@ ci-local: check
 	fi
 	buf breaking --against ".git#ref=$$(git merge-base origin/main HEAD)"
 	scripts/check-release-version_test.sh
+	scripts/check-release-on-main_test.sh
+	scripts/latest-release-tag_test.sh
 	! grep -oE 'require\("[^"]+"\)' plugin/dist/main.js | grep -v 'require("obsidian")'
 
 # make plugin-install VAULT=~/vaults/test [CONFIG_DIR=.obsidian]
