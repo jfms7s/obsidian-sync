@@ -358,7 +358,7 @@ deploy/    Compose stack with Caddy, systemd units (the server, and obsync-cli a
 scripts/   Release checks
 ```
 
-You need Go (the `go.mod` pins the toolchain), Node 22.12 or newer (`.nvmrc`; on an older Node the plugin tests fail with "Cannot find native binding"), and, for `make test` only, a C compiler: the server is pure Go and builds without one, but Go's race detector needs cgo.
+You need Go (the `go.mod` pins the toolchain), Node 22.13 or newer (`.nvmrc`; the plugin tests use `node:sqlite`, which 22.12 still keeps behind a flag, and on an older Node they fail with "Cannot find native binding"), and, for `make test` only, a C compiler: the server is pure Go and builds without one, but Go's race detector needs cgo.
 
 ```bash
 make tools            # buf, protoc-gen-go, golangci-lint into ./bin, and npm ci
