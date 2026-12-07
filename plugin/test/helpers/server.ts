@@ -7,6 +7,7 @@ import { cpSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { DatabaseSync } from 'node:sqlite';
 
 export interface TestServer {
   url: string;
@@ -19,7 +20,11 @@ export interface TestServer {
    * meta.db with its WAL as they are between two requests, and the blobs.
    */
   hotSnapshot(): Promise<string>;
-  /** Stops the server, replaces its data with a snapshot (a restore from backup) and starts it again on the same port. */
+  /**
+   * Stops the server, replaces its data with a snapshot (a restore from
+   * backup) and starts it again on the same port. A hot copy loses the
+   * maintenance lease it may have caught from a running pass.
+   */
   restore(snapshot: string): Promise<void>;
   /**
    * Stops the server, runs one maintenance pass (`obsync admin maintenance
@@ -104,6 +109,22 @@ async function waitReady(url: string, proc: ChildProcess): Promise<void> {
   throw new Error('obsync did not become ready');
 }
 
+/**
+ * Deletes the maintenance lease row from a restored hot copy (test-only). A
+ * hot copy taken while the server's own pass ran holds that pass's lease for
+ * ten minutes, far longer than a test or seed runs, so every later
+ * `admin maintenance run` on it, or on a cold backup of it, would be refused.
+ * The holder is a process that is gone; nothing else in the data changes.
+ */
+function dropCopiedLease(dataDir: string): void {
+  const db = new DatabaseSync(join(dataDir, 'meta.db'));
+  try {
+    db.prepare('DELETE FROM job_leases WHERE name = ?').run('maintenance');
+  } finally {
+    db.close();
+  }
+}
+
 /** SIGTERM, then SIGKILL if the process has not exited within 5 s; resolves once it has exited. */
 async function kill(proc: ChildProcess): Promise<void> {
   if (proc.exitCode !== null || proc.signalCode !== null) return;
@@ -117,6 +138,7 @@ async function kill(proc: ChildProcess): Promise<void> {
 export async function startServer(bin: string, opts: { env?: Record<string, string> } = {}): Promise<TestServer> {
   const dataDir = mkdtempSync(join(tmpdir(), 'obsync-data-'));
   const snapshots: string[] = [];
+  const hotCopies = new Set<string>();
   let proc: ChildProcess;
   let env: NodeJS.ProcessEnv = {};
   let url = '';
@@ -178,12 +200,14 @@ export async function startServer(bin: string, opts: { env?: Record<string, stri
       const copy = mkdtempSync(join(tmpdir(), 'obsync-hot-'));
       cpSync(dataDir, copy, { recursive: true });
       snapshots.push(copy);
+      hotCopies.add(copy);
       return copy;
     },
     restore: async (snapshot) => {
       await kill(proc);
       rmSync(dataDir, { recursive: true, force: true });
       cpSync(snapshot, dataDir, { recursive: true });
+      if (hotCopies.has(snapshot)) dropCopiedLease(dataDir);
       await relaunch(listen);
     },
     maintenance: async (asOf) => {
