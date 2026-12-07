@@ -62,10 +62,10 @@
 // a pending commit, a trash entry purged while a device is offline. A hot
 // backup taken while the server's own pass ran (it runs one at every start)
 // holds that pass's lease for ten minutes, far longer than a seed runs. The
-// test server's restore deletes that lease row from a hot copy before it
-// starts on it (left there, the row would also travel into any cold backup
-// of the restored server), so every maintenance operation runs a pass and a
-// refusal fails the seed.
+// test server's restore starts the server on the hot copy untouched, then
+// deletes that copied lease row (left there, the row would also travel into
+// any cold backup of the restored server), so every maintenance operation
+// runs a pass and a refusal fails the seed.
 import type { ApiClient } from '../../src/api/client';
 import { NetworkError } from '../../src/api/errors';
 import { CHUNK_SIZE } from '../../src/api/limits';

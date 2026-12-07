@@ -3,7 +3,7 @@
 // never race for a port), with a throwaway data directory and rate limits
 // disabled (unless a test sets them), and creates users through the admin CLI.
 import { spawn, execFile, type ChildProcess } from 'node:child_process';
-import { cpSync, mkdtempSync, rmSync } from 'node:fs';
+import { copyFileSync, cpSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -22,8 +22,9 @@ export interface TestServer {
   hotSnapshot(): Promise<string>;
   /**
    * Stops the server, replaces its data with a snapshot (a restore from
-   * backup) and starts it again on the same port. A hot copy loses the
-   * maintenance lease it may have caught from a running pass.
+   * backup) and starts it again on the same port. The server starts on the
+   * copy untouched; then a hot copy loses the maintenance lease it may have
+   * caught from a running pass.
    */
   restore(snapshot: string): Promise<void>;
   /**
@@ -110,16 +111,44 @@ async function waitReady(url: string, proc: ChildProcess): Promise<void> {
 }
 
 /**
- * Deletes the maintenance lease row from a restored hot copy (test-only). A
- * hot copy taken while the server's own pass ran holds that pass's lease for
- * ten minutes, far longer than a test or seed runs, so every later
- * `admin maintenance run` on it, or on a cold backup of it, would be refused.
- * The holder is a process that is gone; nothing else in the data changes.
+ * Who holds the maintenance lease in a hot copy, or null. Read from a
+ * throwaway copy of its meta.db and WAL: opening the snapshot itself, or the
+ * data directory restored from it, would replay its WAL and, on close,
+ * checkpoint and delete it, so the server would never start on a raw hot copy.
  */
-function dropCopiedLease(dataDir: string): void {
-  const db = new DatabaseSync(join(dataDir, 'meta.db'));
+function copiedLeaseHolder(snapshot: string): string | null {
+  if (!existsSync(join(snapshot, 'meta.db'))) return null;
+  const scratch = mkdtempSync(join(tmpdir(), 'obsync-lease-'));
   try {
-    db.prepare('DELETE FROM job_leases WHERE name = ?').run('maintenance');
+    for (const f of ['meta.db', 'meta.db-wal']) {
+      if (existsSync(join(snapshot, f))) copyFileSync(join(snapshot, f), join(scratch, f));
+    }
+    const db = new DatabaseSync(join(scratch, 'meta.db'));
+    try {
+      const row = db.prepare('SELECT holder FROM job_leases WHERE name = ?').get('maintenance');
+      return typeof row?.['holder'] === 'string' ? row['holder'] : null;
+    } finally {
+      db.close();
+    }
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Deletes the maintenance lease a restored hot copy brought along (test-only),
+ * once the server runs on it: a hot copy taken while the server's own pass ran
+ * holds that pass's lease for ten minutes, far longer than a test or seed
+ * runs, so every later `admin maintenance run` on it, or on a cold backup of
+ * it, would be refused. Only that holder's row goes: if the copied lease had
+ * run out, the new server's startup pass may have taken the lease (under its
+ * own holder) or taken and released it, and either is left alone. The server
+ * holds the database open, so closing this connection checkpoints nothing.
+ */
+function dropCopiedLease(dataDir: string, holder: string): void {
+  const db = new DatabaseSync(join(dataDir, 'meta.db'), { timeout: 5_000 });
+  try {
+    db.prepare('DELETE FROM job_leases WHERE name = ? AND holder = ?').run('maintenance', holder);
   } finally {
     db.close();
   }
@@ -207,8 +236,12 @@ export async function startServer(bin: string, opts: { env?: Record<string, stri
       await kill(proc);
       rmSync(dataDir, { recursive: true, force: true });
       cpSync(snapshot, dataDir, { recursive: true });
-      if (hotCopies.has(snapshot)) dropCopiedLease(dataDir);
+      const staleHolder = hotCopies.has(snapshot) ? copiedLeaseHolder(snapshot) : null;
+      // The server opens the copy as it is, a hot copy's live WAL and stale
+      // -shm included: its own SQLite must recover them, as after a real
+      // restore of a hot backup. Nothing here opens the copy before it does.
       await relaunch(listen);
+      if (staleHolder !== null) dropCopiedLease(dataDir, staleHolder);
     },
     maintenance: async (asOf) => {
       // The running server holds the maintenance lease (and releases it on exit).
