@@ -103,6 +103,18 @@ describe('LocalState', () => {
     expect(await st.getCursorAnchor()).toBeNull();
   });
 
+  it('keeps the version a deletion removed across reopening and a server rollback', async () => {
+    const factory = new IDBFactory();
+    const st = await open(factory, 'deleted-version');
+    const tombstone = rec({ versionId: '02', deleted: true, deletedVersionId: '01', contentHash: null, size: 0 });
+    await st.recordSynced(tombstone, null);
+    st.close();
+    const again = await open(factory, 'deleted-version');
+    expect(await again.getFile('aa')).toEqual(tombstone);
+    await again.forgetSyncedVersions();
+    expect(await again.getFile('aa')).toEqual({ ...tombstone, versionId: null, localMtime: -1, seq: 0 });
+  });
+
   it('keeps refusals and failures per path', async () => {
     const st = await open();
     await st.putRefusal({ path: 'big.bin', fingerprint: 'stat:9:1', message: 'too large' });

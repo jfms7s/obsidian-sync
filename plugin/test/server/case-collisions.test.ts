@@ -184,6 +184,65 @@ describe('names that differ only in letter case', () => {
     expect(head?.deleted).toBe(true);
   });
 
+  it('deletes a restored file again after each of several restores of the same backup', async () => {
+    // Deleting it again builds on the restored version, so that deletion
+    // records the same version as removed, and the next restore of the
+    // backup is caught as well.
+    const user = await newUser(srv);
+    const a = await makeClient(srv, user, { name: 'Laptop', vault: 'create', caseInsensitive: true });
+    const b = await makeClient(srv, user, { name: 'Phone', vault: a.vaultId, caseInsensitive: true });
+    const keeps = await nameKeepingCollision(a, 'todo.md', 'TODO.md');
+    const old = keeps === 'todo.md' ? 'TODO.md' : 'todo.md';
+    await a.adapter.write(old, text('old note\n'));
+    await settle([a, b]);
+    const restored = (await a.state.filesByPath(old))[0]!.versionId;
+    const backup = await srv.snapshot();
+    await a.adapter.remove(old);
+    await settle([a, b]);
+    await b.adapter.write(keeps, text('new note\n'));
+    await settle([a, b]);
+    for (let round = 0; round < 2; round++) {
+      await srv.restore(backup);
+      await settle([a, b]);
+      const settled = files(a.adapter);
+      expect(files(b.adapter)).toEqual(settled);
+      expect(settled[keeps]).toBe('new note\n');
+      expect(copies(a)).toHaveLength(1);
+      expect(settled[copies(a)[0]!]).toBe('old note\n');
+      expect((await headOf(a, old))?.deleted).toBe(true);
+      for (const d of [a, b]) expect((await d.state.filesByPath(old))[0]).toMatchObject({ deleted: true, deletedVersionId: restored });
+    }
+  });
+
+  it('shadows a restored file that was edited after the backup and then deleted, and deletes nothing (a known gap)', async () => {
+    // The restored version is older than the one the deletion removed, so
+    // the devices cannot tell it from a file nobody deleted: they keep it
+    // beside the name's holder, as before, and the server keeps it live.
+    const user = await newUser(srv);
+    const a = await makeClient(srv, user, { name: 'Laptop', vault: 'create', caseInsensitive: true });
+    const b = await makeClient(srv, user, { name: 'Phone', vault: a.vaultId, caseInsensitive: true });
+    const keeps = await nameKeepingCollision(a, 'todo.md', 'TODO.md');
+    const old = keeps === 'todo.md' ? 'TODO.md' : 'todo.md';
+    await a.adapter.write(old, text('old note\n'));
+    await settle([a, b]);
+    const backup = await srv.snapshot();
+    await a.adapter.write(old, text('edited note\n'));
+    await settle([a, b]);
+    await a.adapter.remove(old);
+    await settle([a, b]);
+    await b.adapter.write(keeps, text('new note\n'));
+    await settle([a, b]);
+    await srv.restore(backup);
+    await settle([a, b]);
+    const settled = files(a.adapter);
+    expect(files(b.adapter)).toEqual(settled);
+    expect(settled[keeps]).toBe('new note\n');
+    expect(copies(a)).toHaveLength(1);
+    expect(settled[copies(a)[0]!]).toBe('old note\n');
+    for (const d of [a, b]) expect((await d.state.filesByPath(old))[0]).toMatchObject({ shadowed: true, shadowedBy: 'case' });
+    expect((await headOf(a, old))?.deleted).toBe(false);
+  });
+
   /**
    * A case-sensitive desktop and a case-insensitive laptop. The desktop
    * creates the losing name of a case collision after a backup and deletes it
