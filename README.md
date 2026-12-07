@@ -374,7 +374,7 @@ Dependabot proposes grouped updates every week for the workflows' actions, the i
 
 The plugin tests start the real `obsync` server; the convergence suite runs three simulated devices through 60 random operations per seed (edits, edits made while a sync cycle is running, renames, deletes, going offline, crashes, server backups and restores, server maintenance passes (history pruning, trash purge, chunk collection) on a server with very short retention, case-only renames, folder and file clashes, one device with whole-second mtimes in a third of the seeds) and checks that every device ends with the same vault and that no edit is lost. CI runs 100 seeds on every push, 1,000 before every release, and 1,000 new seeds every night. A failing seed prints its whole history and can be replayed with `CONVERGENCE_SEED=<n> make convergence`.
 
-Releases are made by pushing a tag `X.Y.Z` that matches `manifest.json` (no `v`): the release workflow runs 1,000 convergence seeds, builds the binaries, the plugin files, `obsync-cli.mjs` and the multi-arch images (`obsync`, the server, and `obsync-cli`), and publishes them together.
+Releases are made by pushing a tag `X.Y.Z` that matches `manifest.json` (no `v`): the release workflow runs 1,000 convergence seeds, builds the binaries, the plugin files, `obsync-cli.mjs` and the multi-arch images (`obsync`, the server, and `obsync-cli`), and publishes them together. The tagged commit must be on `main`, or the release stops before anything is built, and `latest` only ever moves to the highest release tag on `main`.
 
 ## Mutation testing
 

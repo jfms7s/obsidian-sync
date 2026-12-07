@@ -1,10 +1,11 @@
 name: Release
 
-# A tag X.Y.Z (no "v") that matches manifest.json publishes, all together: the
-# plugin files Obsidian installs from, the headless client obsync-cli.mjs, the
-# server binaries (Linux, macOS and Windows), and the two container images (the
-# server's, and obsync-cli's). Nothing is published until every CI check
-# (checks.yml) and the 1,000-seed convergence suite have passed.
+# A tag X.Y.Z (no "v") on a commit on main that matches manifest.json
+# publishes, all together: the plugin files Obsidian installs from, the
+# headless client obsync-cli.mjs, the server binaries (Linux, macOS and
+# Windows), and the two container images (the server's, and obsync-cli's).
+# Nothing is published until every CI check (checks.yml) and the 1,000-seed
+# convergence suite have passed.
 on:
   push:
     tags: ["[0-9]+.[0-9]+.[0-9]+"]
@@ -18,13 +19,26 @@ env:
 
 jobs:
   verify:
-    name: The tag matches the manifest
+    name: The tag is on main and matches the manifest
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # The whole history, to tell whether main contains the tagged commit.
+          fetch-depth: 0
           persist-credentials: false
-      # The script's own tests run in checks, before anything is published.
+      # Belt and braces: fetch-depth 0 already fetches every branch, so this
+      # never fetches today; it covers a checkout that someday does not.
+      # Without persisted credentials the fetch only works because the
+      # repository is public.
+      - name: origin/main is fetched
+        run: |
+          git show-ref --verify --quiet refs/remotes/origin/main \
+            || git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+      # The scripts' own tests run in checks, before anything is published.
+      # The full ref: the short name origin/main would resolve to a pushed tag
+      # of that name first.
+      - run: scripts/check-release-on-main.sh "$GITHUB_SHA" refs/remotes/origin/main
       - run: scripts/check-release-version.sh "$GITHUB_REF_NAME"
 
   # Every check ci.yml runs, from the same workflow: the tag may point at a
@@ -230,6 +244,19 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      # The tags and main's history, for "Move latest". First, because a
+      # checkout empties a workspace that is not yet a repository.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # Belt and braces, as in verify: fetch-depth 0 already fetched main.
+      # Only works without persisted credentials because the repository is
+      # public.
+      - name: origin/main is fetched
+        run: |
+          git show-ref --verify --quiet refs/remotes/origin/main \
+            || git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           # Only this release's files: the convergence reports have other names.
@@ -257,15 +284,11 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      # Only the highest release is latest: re-tagging an older patch must not
-      # move it backwards.
+      # Only the highest release on main is latest: re-tagging an older patch
+      # must not move it backwards, and a version tag off main never counts.
       - name: Move latest to this release
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
-          set -o pipefail
-          highest="$(gh api --paginate "repos/$GITHUB_REPOSITORY/tags" --jq '.[].name' \
-            | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)"
+          highest="$(scripts/latest-release-tag.sh refs/remotes/origin/main)"
           if [ "$highest" != "$GITHUB_REF_NAME" ]; then
             echo "latest stays where it is: $GITHUB_REF_NAME is older than $highest"
             exit 0
