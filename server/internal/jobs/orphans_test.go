@@ -92,15 +92,21 @@ func (f *orphanFixture) runnerGrace(st jobs.Store, blobs blob.Store, grace time.
 }
 
 // synced records a client's activity in st an hour after the sweep clock's
-// time: it touches the anchor's chunk, as an upload or a commit does. The
-// store clock is moved there only for the touch, so the passes' now (and
-// chunk GC) stays put.
+// time, as an upload or a commit does.
 func (f *orphanFixture) synced(st *store.Store) {
+	f.t.Helper()
+	f.touchAt(st, f.sweep.Now().Add(time.Hour))
+}
+
+// touchAt records a client's activity in st with the store clock at at: it
+// touches the anchor's chunk, so touched_at is at. The store clock is moved
+// there only for the touch, so the passes' now (and chunk GC) stays put.
+func (f *orphanFixture) touchAt(st *store.Store, at time.Time) {
 	f.t.Helper()
 	if f.anchorChunk == nil {
 		f.t.Fatal("setup: no anchor chunk to touch")
 	}
-	d := f.sweep.Now().Add(time.Hour).Sub(f.clk.Now())
+	d := at.Sub(f.clk.Now())
 	f.clk.Advance(d)
 	defer f.clk.Advance(-d)
 	exists, err := st.TouchChunks(context.Background(), f.vault.ID, [][]byte{f.anchorChunk})
@@ -648,6 +654,45 @@ func TestRunOnceChunkActivityBeforeTheCandidateDoesNotCount(t *testing.T) {
 	}
 	if !strings.Contains(f.logs.String(), heldIdleLog+" held=3") {
 		t.Errorf("missing held-back log:\n%s", f.logs.String())
+	}
+}
+
+// A drill on a host whose clock is behind the live server's: the export
+// carries touched_at values written by the live server's clock, which lie
+// after anything the drill's clock reads, so "activity after the candidate
+// was recorded" by that comparison alone holds without any client. The
+// drill deletes nothing until MAX(touched_at) in its database moves past
+// what it was at the drill's first sweep, which takes a client; once one
+// touches a chunk later than that, the candidates go.
+func TestRunOnceSkewedCopyDeletesNothingWithoutNewActivity(t *testing.T) {
+	f := newOrphanFixture(t)
+	f.anchor()
+	ahead := f.sweep.Now().Add(30 * day) // the live host's clock is a month ahead
+	f.touchAt(f.st, ahead)               // the live server's clients sync
+	exported := f.exportOf(f.st)
+	uploaded := f.uploads(f.st, 3)
+	drill := f.runner(exported, f.blobs)
+	f.run(drill)
+	if n := f.countCandidates(exported); n != 3 {
+		t.Fatalf("setup: the drill recorded %d candidates, want 3", n)
+	}
+	for i := range 3 {
+		f.sweep.Advance(day)
+		f.logs.Reset()
+		f.run(drill)
+		if n := f.left(uploaded); n != 3 {
+			t.Fatalf("day %d: a drill on a copy from a clock ahead deleted %d live blobs", i+1, 3-n)
+		}
+		if !strings.Contains(f.logs.String(), heldIdleLog+" held=3") {
+			t.Fatalf("day %d: missing held-back log:\n%s", i+1, f.logs.String())
+		}
+	}
+
+	f.touchAt(exported, ahead.Add(time.Hour)) // a client syncs to the drill
+	f.sweep.Advance(day)
+	f.run(drill)
+	if n := f.left(uploaded); n != 0 {
+		t.Fatalf("%d of 3 rowless blobs left after new chunk activity in the database", n)
 	}
 }
 
