@@ -1,8 +1,7 @@
 // Package jobs runs periodic maintenance: retention pruning, chunk garbage
 // collection, then (daily) removal of stale blob temp files and orphaned
-// blobs. A database lease makes
-// one process run it at a time, and lets obsync admin export keep it from
-// deleting anything while a backup is taken.
+// blobs. A database lease makes one process run it at a time, and lets
+// obsync admin export keep it from deleting anything while a backup is taken.
 package jobs
 
 import (
