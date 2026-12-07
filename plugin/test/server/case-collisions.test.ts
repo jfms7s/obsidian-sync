@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, inject, it } from 'vitest';
 import { fileIdFor } from '../../src/crypto/objects';
 import { keyringFromStored } from '../../src/services/vaults';
-import { toHex } from '../../src/util/bytes';
+import { equalBytes, toHex } from '../../src/util/bytes';
 import { ManualClock } from '../../src/util/clock';
 import { CONFLICT_COPY_PATTERN } from '../../src/util/path';
 import { makeClient, settle, type SimClient } from '../helpers/client';
@@ -150,5 +150,37 @@ describe('names that differ only in letter case', () => {
       expect(Object.values(files(a.adapter)).sort()).toEqual(['laptop wrote this\n', 'phone wrote this\n']);
     }
     expect([...wonBy].sort()).toEqual(['laptop', 'phone']);
+  });
+
+  it('deletes a file again when a server restore brings it back under a name a case variant holds (convergence seed 61952)', async () => {
+    // A note is deleted after a backup, and a note whose name differs only
+    // in letter case, and keeps the path in a collision, takes its place.
+    // The restore brings the deleted note back live on the server, but no
+    // case-insensitive device can hold it beside the other one: each saves
+    // it as a copy. Its name must then be deleted again, not stay live on
+    // the server where no device holds it.
+    const user = await newUser(srv);
+    const a = await makeClient(srv, user, { name: 'Laptop', vault: 'create', caseInsensitive: true });
+    const b = await makeClient(srv, user, { name: 'Phone', vault: a.vaultId, caseInsensitive: true });
+    const keeps = await nameKeepingCollision(a, 'todo.md', 'TODO.md');
+    const old = keeps === 'todo.md' ? 'TODO.md' : 'todo.md';
+    await a.adapter.write(old, text('old note\n'));
+    await settle([a, b]);
+    const backup = await srv.snapshot();
+    await a.adapter.remove(old);
+    await settle([a, b]);
+    await b.adapter.write(keeps, text('new note\n'));
+    await settle([a, b]);
+    await srv.restore(backup);
+    await settle([a, b]);
+    const settled = files(a.adapter);
+    expect(files(b.adapter)).toEqual(settled);
+    expect(settled[keeps]).toBe('new note\n');
+    expect(copies(a)).toHaveLength(1);
+    expect(settled[copies(a)[0]!]).toBe('old note\n');
+    // The server agrees: the old name is not a live file that no device holds.
+    const oldId = await fileIdFor(a.ring.namingKey, old);
+    const head = (await a.api.heads(a.vaultId, null)).heads.find((h) => equalBytes(h.fileId, oldId));
+    expect(head?.deleted).toBe(true);
   });
 });
