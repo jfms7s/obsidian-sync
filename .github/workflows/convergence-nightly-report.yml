@@ -1,0 +1,92 @@
+name: Convergence nightly report
+
+# When a scheduled (nightly) run of convergence.yml fails, opens one issue
+# labelled convergence-nightly, or comments on the one already open, with the
+# run link, the seed range and the failing seeds with their error lines.
+#
+# A workflow of its own rather than a job in convergence.yml: a called
+# workflow cannot ask for more than its caller grants, so a job there asking
+# for issues: write would stop ci.yml and release.yml (contents: read) from
+# starting at all. workflow_run fires only for runs of the Convergence
+# workflow itself (schedule and workflow_dispatch), never for ci.yml or
+# release.yml calling it, and the job keeps only the scheduled ones.
+on:
+  workflow_run:
+    workflows: [Convergence]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  report:
+    name: open or update the nightly failure issue
+    if: >-
+      github.event.workflow_run.event == 'schedule' &&
+      (github.event.workflow_run.conclusion == 'failure' || github.event.workflow_run.conclusion == 'timed_out')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read # the run's logs and seed reports
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+      RUN_NUMBER: ${{ github.event.workflow_run.run_number }}
+      RUN_URL: ${{ github.event.workflow_run.html_url }}
+      LABEL: convergence-nightly
+    steps:
+      - name: Open or update the issue
+        run: |
+          for v in "$RUN_ID" "$RUN_ATTEMPT" "$RUN_NUMBER"; do
+            if ! [[ "$v" =~ ^[0-9]+$ ]]; then echo "unexpected run id, attempt or number: $v" >&2; exit 1; fi
+          done
+          # The nightly range, as convergence.yml computes it for a schedule
+          # run (1,000 seeds from 1000 + run number * 1000); keep them in step.
+          first=$(( 1000 + RUN_NUMBER * 1000 ))
+          range="$first to $(( first + 999 ))"
+
+          # Failing seeds from the shards' reports (a shard that timed out
+          # or crashed before its summary has none; its log still shows).
+          failed=""
+          if gh run download "$RUN_ID" --pattern "convergence-report-$RUN_ID-$RUN_ATTEMPT-*" --dir reports; then
+            failed=$(find reports -name report.json -exec jq -r '.summary.failed[]' {} + | sort -n | paste -sd ' ' - || true)
+          fi
+
+          # Each shard's summary line, and each failing seed's FAIL line with
+          # the error line after it, from the failed jobs' logs (colours and
+          # the job/step/time prefix stripped). Inside a code fence, so
+          # nothing in them renders or mentions anyone.
+          errors=""
+          if gh run view "$RUN_ID" --attempt "$RUN_ATTEMPT" --log-failed > failed.log; then
+            sed -E 's/(\x1b|\^\[)\[[0-9;]*m//g; s/^[^\t]*\t[^\t]*\t[^ ]* //' failed.log > failed.txt
+            errors=$({
+              grep -E '^convergence: [0-9]+ seeds run' failed.txt
+              grep -E -A1 '^ *FAIL .*> seed [0-9]+ ' failed.txt | grep -v '^--$'
+            } | sed 's/```/` ` `/g' | head -c 30000 || true)
+          fi
+
+          {
+            echo "The nightly convergence run [#$RUN_NUMBER (attempt $RUN_ATTEMPT)]($RUN_URL) failed."
+            echo
+            echo "- Seeds run: $range"
+            echo "- Failing seeds: ${failed:-not in the reports (see the run)}"
+            echo
+            echo "Replay one with \`CONVERGENCE_SEED=<n> make convergence\`."
+            if [ -n "$errors" ]; then
+              echo
+              echo '```'
+              echo "$errors"
+              echo '```'
+            fi
+          } > body.md
+
+          gh label create "$LABEL" --color B60205 \
+            --description "A scheduled convergence run failed" 2>/dev/null || true
+          open=$(gh issue list --label "$LABEL" --state open --limit 1 --json number --jq '.[0].number // empty')
+          if [ -n "$open" ]; then
+            gh issue comment "$open" --body-file body.md
+          else
+            gh issue create --title "Nightly convergence run failed" --label "$LABEL" --body-file body.md
+          fi
