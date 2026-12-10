@@ -156,7 +156,16 @@ func sameKeyBundle(stored store.KeyBundle, kb *obsyncv1.KeyBundle, data []byte) 
 }
 
 func validateKeyBundle(kb *obsyncv1.KeyBundle) error {
-	p := kb.GetPassParams()
+	if err := validateBundleKeys(kb); err != nil {
+		return err
+	}
+	if err := validateArgon2Params(kb.GetPassParams()); err != nil {
+		return err
+	}
+	return validateWrappedKeys(kb)
+}
+
+func validateBundleKeys(kb *obsyncv1.KeyBundle) error {
 	switch {
 	case len(kb.PublicEncKey) != 32:
 		return apperr.New(apperr.Invalid, "public_enc_key must be 32 bytes")
@@ -164,11 +173,23 @@ func validateKeyBundle(kb *obsyncv1.KeyBundle) error {
 		return apperr.New(apperr.Invalid, "public_sign_key must be 32 bytes")
 	case len(kb.PassSalt) < 16 || len(kb.PassSalt) > 64:
 		return apperr.New(apperr.Invalid, "pass_salt must be 16 to 64 bytes")
+	}
+	return nil
+}
+
+func validateArgon2Params(p *obsyncv1.Argon2Params) error {
+	switch {
 	case p == nil || p.MemoryKib < MinArgon2MemoryKib || p.Iterations < 1 || p.Parallelism < 1:
 		return apperr.New(apperr.Invalid, "pass_params are missing or weaker than %d KiB / 1 iteration", MinArgon2MemoryKib)
 	case p.MemoryKib > MaxArgon2MemoryKib || p.Iterations > MaxArgon2Iterations || p.Parallelism > MaxArgon2Parallelism:
 		return apperr.New(apperr.Invalid, "pass_params exceed %d KiB / %d iterations / %d lanes",
 			MaxArgon2MemoryKib, MaxArgon2Iterations, MaxArgon2Parallelism)
+	}
+	return nil
+}
+
+func validateWrappedKeys(kb *obsyncv1.KeyBundle) error {
+	switch {
 	case len(kb.PassWrapped) == 0 || len(kb.PassWrapped) > maxWrappedKeyBytes:
 		return apperr.New(apperr.Invalid, "pass_wrapped must be 1 to %d bytes", maxWrappedKeyBytes)
 	case len(kb.RecoveryWrapped) == 0 || len(kb.RecoveryWrapped) > maxWrappedKeyBytes:
@@ -214,21 +235,34 @@ func validateNewVault(nv NewVault) error {
 	if len(nv.EncName) == 0 || len(nv.EncName) > maxEncNameBytes {
 		return apperr.New(apperr.Invalid, "enc_name must be 1 to %d bytes", maxEncNameBytes)
 	}
+	return validateNewVaultKeys(nv.Keys)
+}
+
+// validateNewVaultKeys requires one sealed key for each of epochs 0 and 1.
+func validateNewVaultKeys(keys []store.VaultKey) error {
 	seen := map[int]bool{}
-	for _, k := range nv.Keys {
-		if k.Epoch < 0 || k.Epoch > 1 {
-			return apperr.New(apperr.Invalid, "a new vault has only epochs 0 (naming key) and 1")
-		}
-		if seen[k.Epoch] {
-			return apperr.New(apperr.Invalid, "epoch %d appears twice", k.Epoch)
-		}
-		if len(k.SealedKey) == 0 || len(k.SealedKey) > maxSealedKeyBytes {
-			return apperr.New(apperr.Invalid, "sealed keys must be 1 to %d bytes", maxSealedKeyBytes)
+	for _, k := range keys {
+		if err := validateNewVaultKey(k, seen); err != nil {
+			return err
 		}
 		seen[k.Epoch] = true
 	}
 	if !seen[0] || !seen[1] {
 		return apperr.New(apperr.Invalid, "keys for epochs 0 and 1 are required")
+	}
+	return nil
+}
+
+// validateNewVaultKey checks one key against the epochs already seen.
+func validateNewVaultKey(k store.VaultKey, seen map[int]bool) error {
+	if k.Epoch < 0 || k.Epoch > 1 {
+		return apperr.New(apperr.Invalid, "a new vault has only epochs 0 (naming key) and 1")
+	}
+	if seen[k.Epoch] {
+		return apperr.New(apperr.Invalid, "epoch %d appears twice", k.Epoch)
+	}
+	if len(k.SealedKey) == 0 || len(k.SealedKey) > maxSealedKeyBytes {
+		return apperr.New(apperr.Invalid, "sealed keys must be 1 to %d bytes", maxSealedKeyBytes)
 	}
 	return nil
 }
