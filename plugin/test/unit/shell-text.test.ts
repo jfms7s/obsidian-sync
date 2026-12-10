@@ -100,6 +100,20 @@ describe('noticeFor', () => {
     expect(message).not.toContain(LOG);
   });
 
+  it('words the settings, ignore-line and held-deletion notices, and falls back for an unknown code', () => {
+    expect(view({ code: 'DELETIONS_HELD' })).toMatch(/^Obsync: some files deleted on this device are on hold/);
+    expect(view({ code: 'IGNORE_LINES_SKIPPED', path: '.obsyncignore', count: 1 })).toBe('Obsync: 1 line of .obsyncignore use unsupported syntax and were skipped. See the Obsync settings.');
+    expect(view({ code: 'IGNORE_LINES_SKIPPED', count: 3 })).toBe('Obsync: 3 lines of a file use unsupported syntax and were skipped. See the Obsync settings.');
+    expect(view({ code: 'IGNORE_LINES_SKIPPED' })).toMatch(/^Obsync: some lines of a file/);
+    expect(view({ code: 'SETTINGS_APPLIED', devices: ['Phone', 'Laptop'] })).toBe('Obsync: Obsidian settings from Phone, Laptop were applied. Restart Obsidian to use them.');
+    expect(view({ code: 'SETTINGS_APPLIED', devices: [] })).toMatch(/from another device were applied/);
+    expect(view({ code: 'SETTINGS_APPLIED' })).toMatch(/from another device were applied/);
+    expect(view({ code: 'SETTINGS_REPLACED', path: 'app.json' })).toMatch(/^Obsync: app\.json could not be merged/);
+    expect(view({ code: 'COMMIT_REJECTED' })).toBe('Obsync: the server refused a file; it is not synced until it changes.');
+    expect(view({ code: 'PATH_COLLISION', path: 'docs', conflictPath: 'docs (c)' })).toBe('Obsync: docs could not keep its name here, so it was saved as docs (c).');
+    expect(view({ code: 'NOPE' as never })).toBe('Obsync: something needs attention (NOPE).');
+  });
+
   it('says what to do when the device is signed out or loses the vault', () => {
     expect(noticeFor({ type: 'notice', code: 'DEVICE_REVOKED', persistent: true, message: 'x' })!.message).toMatch(/sign in again/i);
     expect(noticeFor({ type: 'notice', code: 'UNAUTHORIZED', persistent: true, message: 'x' })!.message).toMatch(/sign in again/i);
@@ -158,6 +172,19 @@ describe('describeError', () => {
     expect(describeError(new ApiError(ErrorCode.TOO_LARGE, 'm', 413))).toEqual({ kind: 'none', message: 'The file is too large for the server.' });
     expect(describeError(new ApiError(ErrorCode.STALE_EPOCH, 'm', 409))).toEqual({ kind: 'retry', message: 'The vault key changed. Try again.' });
     expect(describeError(new ApiError(ErrorCode.UNSPECIFIED, 'unavailable', 503))).toEqual({ kind: 'retry', message: 'The server had a problem. Try again later.' });
+  });
+
+  it('words the remaining server answers exactly', () => {
+    expect(describeError(err(ErrorCode.UNAUTHORIZED))).toEqual({ kind: 'login', message: 'The server did not accept this device or those credentials. Sign in again.' });
+    expect(describeError(err(ErrorCode.DEVICE_REVOKED))).toEqual({ kind: 'login', message: 'This device was removed from your account. Sign in again.' });
+    expect(describeError(err(ErrorCode.WRONG_PASSWORD, 'nope', 403))).toEqual({ kind: 'fix-input', message: 'The account password is wrong.' });
+    expect(describeError(err(ErrorCode.WRONG_PASSWORD, 'bad Code', 403)).message).toMatch(/^The code is wrong or was used already\./);
+    expect(describeError(err(ErrorCode.SECOND_FACTOR_REQUIRED, 'm', 401)).message).toBe('Enter the code from your authenticator app, or a recovery code.');
+    expect(describeError(err(ErrorCode.QUOTA_EXCEEDED, 'm', 413)).message).toBe('The storage quota is used up. Free some space or ask the server\'s administrator.');
+    expect(describeError(err(ErrorCode.RATE_LIMITED, 'm', 429)).message).toBe('Too many requests. Try again in 1 seconds.');
+    expect(describeError(err(ErrorCode.RATE_LIMITED, 'm', 429, 1500)).message).toBe('Too many requests. Try again in 2 seconds.');
+    expect(describeError(err(ErrorCode.NOT_FOUND, 'gone', 404))).toEqual({ kind: 'none', message: 'The server answered: gone' });
+    expect(describeError(err(ErrorCode.INTERNAL, 'x', 400))).toEqual({ kind: 'retry', message: 'The server had a problem. Try again later.' });
   });
 
   it('does not fail on an empty message', () => {
