@@ -25,59 +25,112 @@ func deps(t *testing.T, st *store.Store, blobs blob.Store, stdin string) (admin.
 		Stdin: strings.NewReader(stdin), Stdout: out}, out
 }
 
-func TestUserCreateListSetPasswordDelete(t *testing.T) {
+// cliEnv is a store and blob store the admin commands run against.
+type cliEnv struct {
+	t     *testing.T
+	st    *store.Store
+	blobs blob.Store
+}
+
+func newCLIEnv(t *testing.T) *cliEnv {
+	t.Helper()
 	st, _ := storetest.New(t)
 	blobs, _ := blob.NewFS(t.TempDir())
+	return &cliEnv{t: t, st: st, blobs: blobs}
+}
 
-	d, out := deps(t, st, blobs, "correct horse\n")
-	if err := admin.Run(ctx, []string{"user", "create", "--username", "alice", "--quota-bytes", "5000"}, d); err != nil {
-		t.Fatal(err)
+// runWith runs one admin command, after mutate (may be nil) adjusts its Deps.
+func (c *cliEnv) runWith(mutate func(*admin.Deps), stdin string, args ...string) (string, error) {
+	c.t.Helper()
+	d, out := deps(c.t, c.st, c.blobs, stdin)
+	if mutate != nil {
+		mutate(&d)
 	}
-	u, err := st.UserByUsername(ctx, "alice")
-	if err != nil || u.QuotaBytes != 5000 {
-		t.Fatalf("user = %+v, err %v", u, err)
-	}
-	if ok, _ := auth.VerifyPassword("correct horse", u.PasswordHash); !ok {
-		t.Fatal("password not set")
-	}
-	if !strings.Contains(out.String(), "created user alice") {
-		t.Fatalf("output = %q", out)
-	}
+	err := admin.Run(ctx, args, d)
+	return out.String(), err
+}
 
-	d, _ = deps(t, st, blobs, "another one\n")
-	if err := admin.Run(ctx, []string{"user", "create", "--username", "alice"}, d); err == nil {
+func (c *cliEnv) run(stdin string, args ...string) (string, error) {
+	c.t.Helper()
+	return c.runWith(nil, stdin, args...)
+}
+
+// mustRun runs one admin command that has to succeed and returns its output.
+func (c *cliEnv) mustRun(stdin string, args ...string) string {
+	c.t.Helper()
+	out, err := c.run(stdin, args...)
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	return out
+}
+
+// wantErrors checks every named command line fails.
+func (c *cliEnv) wantErrors(cases map[string][]string) {
+	c.t.Helper()
+	for name, args := range cases {
+		if _, err := c.run("", args...); err == nil {
+			c.t.Errorf("%s: expected an error", name)
+		}
+	}
+}
+
+// wantOutput fails unless out holds every one of wants.
+func wantOutput(t *testing.T, out string, wants ...string) {
+	t.Helper()
+	for _, want := range wants {
+		if !strings.Contains(out, want) {
+			t.Errorf("output %q does not say %q", out, want)
+		}
+	}
+}
+
+// wantPassword fails unless username's stored password verifies as password.
+func (c *cliEnv) wantPassword(username, password string) store.User {
+	c.t.Helper()
+	u, _ := c.st.UserByUsername(ctx, username)
+	if ok, _ := auth.VerifyPassword(password, u.PasswordHash); !ok {
+		c.t.Fatalf("password of %s is not %q", username, password)
+	}
+	return u
+}
+
+func TestUserCreateListSetPasswordDelete(t *testing.T) {
+	c := newCLIEnv(t)
+
+	out := c.mustRun("correct horse\n", "user", "create", "--username", "alice", "--quota-bytes", "5000")
+	if u := c.wantPassword("alice", "correct horse"); u.QuotaBytes != 5000 {
+		t.Fatalf("user = %+v", u)
+	}
+	wantOutput(t, out, "created user alice")
+
+	if _, err := c.run("another one\n", "user", "create", "--username", "alice"); err == nil {
 		t.Fatal("duplicate user created")
 	}
+	wantOutput(t, c.mustRun("", "user", "list"), "alice")
 
-	d, out = deps(t, st, blobs, "")
-	if err := admin.Run(ctx, []string{"user", "list"}, d); err != nil || !strings.Contains(out.String(), "alice") {
-		t.Fatalf("list = %q, err %v", out, err)
-	}
+	c.mustRun("battery staple\n", "user", "set-password", "--username", "alice")
+	u := c.wantPassword("alice", "battery staple")
 
-	d, _ = deps(t, st, blobs, "battery staple\n")
-	if err := admin.Run(ctx, []string{"user", "set-password", "--username", "alice"}, d); err != nil {
-		t.Fatal(err)
-	}
-	u, _ = st.UserByUsername(ctx, "alice")
-	if ok, _ := auth.VerifyPassword("battery staple", u.PasswordHash); !ok {
-		t.Fatal("password not changed")
-	}
+	c.deleteAliceWithBlob(u.ID)
+}
 
-	vault := storetest.SeedVault(t, st, u.ID)
+// deleteAliceWithBlob gives alice's vault one chunk, deletes her, and checks
+// both the user and the blob are gone.
+func (c *cliEnv) deleteAliceWithBlob(userID string) {
+	c.t.Helper()
+	vault := storetest.SeedVault(c.t, c.st, userID)
 	key := "v/" + vault.ID
-	_ = blobs.Put(ctx, key, strings.NewReader("cipher"))
-	if _, err := st.InsertChunk(ctx, store.Chunk{VaultID: vault.ID, ChunkID: storetest.ChunkID(1), BlobKey: key, Size: 6}); err != nil {
-		t.Fatal(err)
+	_ = c.blobs.Put(ctx, key, strings.NewReader("cipher"))
+	if _, err := c.st.InsertChunk(ctx, store.Chunk{VaultID: vault.ID, ChunkID: storetest.ChunkID(1), BlobKey: key, Size: 6}); err != nil {
+		c.t.Fatal(err)
 	}
-	d, _ = deps(t, st, blobs, "")
-	if err := admin.Run(ctx, []string{"user", "delete", "--username", "alice", "--yes"}, d); err != nil {
-		t.Fatal(err)
+	c.mustRun("", "user", "delete", "--username", "alice", "--yes")
+	if _, err := c.st.UserByUsername(ctx, "alice"); !errors.Is(err, store.ErrNotFound) {
+		c.t.Fatalf("user still there: %v", err)
 	}
-	if _, err := st.UserByUsername(ctx, "alice"); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("user still there: %v", err)
-	}
-	if _, err := blobs.Get(ctx, key); !errors.Is(err, blob.ErrNotFound) {
-		t.Fatalf("blob still there: %v", err)
+	if _, err := c.blobs.Get(ctx, key); !errors.Is(err, blob.ErrNotFound) {
+		c.t.Fatalf("blob still there: %v", err)
 	}
 }
 
@@ -177,35 +230,21 @@ func createAlice(t *testing.T, st *store.Store, blobs blob.Store) {
 }
 
 func TestDeviceListAndRevoke(t *testing.T) {
-	st, _ := storetest.New(t)
-	blobs, _ := blob.NewFS(t.TempDir())
-	createAlice(t, st, blobs)
-	svc, tokens := seedDevices(t, st)
-	u, _ := st.UserByUsername(ctx, "alice")
-	devices, _ := st.ListDevices(ctx, u.ID)
+	c := newCLIEnv(t)
+	createAlice(t, c.st, c.blobs)
+	svc, tokens := seedDevices(t, c.st)
+	u, _ := c.st.UserByUsername(ctx, "alice")
+	devices, _ := c.st.ListDevices(ctx, u.ID)
 	// Both devices were created in the same millisecond, so list order is by
 	// random id: put the laptop (tokens[0]) first.
 	if devices[0].Name != "laptop" {
 		devices[0], devices[1] = devices[1], devices[0]
 	}
 
-	d, out := deps(t, st, blobs, "")
-	if err := admin.Run(ctx, []string{"device", "list", "--username", "alice"}, d); err != nil {
-		t.Fatal(err)
-	}
-	for _, want := range []string{"ID", "LAST_SEEN", "REVOKED", devices[0].ID, "laptop", "phone", "linux", "Z"} {
-		if !strings.Contains(out.String(), want) {
-			t.Errorf("device list does not show %q:\n%s", want, out)
-		}
-	}
+	wantOutput(t, c.mustRun("", "device", "list", "--username", "alice"),
+		"ID", "LAST_SEEN", "REVOKED", devices[0].ID, "laptop", "phone", "linux", "Z")
 
-	d, out = deps(t, st, blobs, "")
-	if err := admin.Run(ctx, []string{"device", "revoke", "--username", "alice", "--id", devices[0].ID}, d); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(out.String(), "revoked 1 device") {
-		t.Fatalf("output = %q", out)
-	}
+	wantOutput(t, c.mustRun("", "device", "revoke", "--username", "alice", "--id", devices[0].ID), "revoked 1 device")
 	if _, err := svc.Authenticate(ctx, tokens[0]); !errors.Is(err, auth.ErrDeviceRevoked) {
 		t.Fatalf("revoked device still authenticates: %v", err)
 	}
@@ -213,30 +252,19 @@ func TestDeviceListAndRevoke(t *testing.T) {
 		t.Fatalf("the other device was revoked too: %v", err)
 	}
 
-	d, out = deps(t, st, blobs, "")
-	if err := admin.Run(ctx, []string{"device", "revoke", "--username", "alice", "--all"}, d); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(out.String(), "revoked 1 device") {
-		t.Fatalf("output = %q", out)
-	}
+	wantOutput(t, c.mustRun("", "device", "revoke", "--username", "alice", "--all"), "revoked 1 device")
 	if _, err := svc.Authenticate(ctx, tokens[1]); !errors.Is(err, auth.ErrDeviceRevoked) {
 		t.Fatalf("revoke --all left a device signed in: %v", err)
 	}
 
-	for name, args := range map[string][]string{
+	c.wantErrors(map[string][]string{
 		"neither":        {"device", "revoke", "--username", "alice"},
 		"both":           {"device", "revoke", "--username", "alice", "--all", "--id", devices[0].ID},
 		"unknown id":     {"device", "revoke", "--username", "alice", "--id", "nope"},
 		"unknown user":   {"device", "list", "--username", "zed"},
 		"no username":    {"device", "list"},
 		"unknown action": {"device", "frobnicate"},
-	} {
-		d, _ := deps(t, st, blobs, "")
-		if err := admin.Run(ctx, args, d); err == nil {
-			t.Errorf("%s: expected an error", name)
-		}
-	}
+	})
 }
 
 func TestSetPasswordCanRevokeDevices(t *testing.T) {
@@ -346,32 +374,25 @@ func TestUserDeleteReportsBlobsItCouldNotRemove(t *testing.T) {
 }
 
 func TestMaintenanceRun(t *testing.T) {
-	st, _ := storetest.New(t)
-	blobs, _ := blob.NewFS(t.TempDir())
+	c := newCLIEnv(t)
 	var got time.Time
 	maintenance := func(_ context.Context, now time.Time) (jobs.Report, error) {
 		got = now
 		return jobs.Report{VersionsPruned: 3, FilesPurged: 2, ChunksDeleted: 7}, nil
 	}
+	withRunner := func(d *admin.Deps) { d.Maintenance = maintenance }
 
-	d, out := deps(t, st, blobs, "")
-	d.Maintenance = maintenance
-	if err := admin.Run(ctx, []string{"maintenance", "run", "--as-of", "2027-01-02T03:04:05Z"}, d); err != nil {
+	out, err := c.runWith(withRunner, "", "maintenance", "run", "--as-of", "2027-01-02T03:04:05Z")
+	if err != nil {
 		t.Fatal(err)
 	}
 	if want := time.Date(2027, 1, 2, 3, 4, 5, 0, time.UTC); !got.Equal(want) {
 		t.Fatalf("now = %v, want %v", got, want)
 	}
-	for _, want := range []string{"2027-01-02T03:04:05Z", "3 versions pruned", "2 files purged", "7 chunks deleted"} {
-		if !strings.Contains(out.String(), want) {
-			t.Errorf("output %q does not say %q", out, want)
-		}
-	}
+	wantOutput(t, out, "2027-01-02T03:04:05Z", "3 versions pruned", "2 files purged", "7 chunks deleted")
 
-	d, _ = deps(t, st, blobs, "")
-	d.Maintenance = maintenance
 	before := time.Now()
-	if err := admin.Run(ctx, []string{"maintenance", "run"}, d); err != nil {
+	if _, err := c.runWith(withRunner, "", "maintenance", "run"); err != nil {
 		t.Fatal(err)
 	}
 	if got.Before(before) || time.Since(got) > time.Minute {
@@ -379,27 +400,31 @@ func TestMaintenanceRun(t *testing.T) {
 	}
 
 	for _, bad := range [][]string{{"maintenance", "run", "--as-of", "yesterday"}, {"maintenance", "run", "extra"}, {"maintenance"}} {
-		d, _ := deps(t, st, blobs, "")
-		d.Maintenance = maintenance
-		if err := admin.Run(ctx, bad, d); err == nil {
+		if _, err := c.runWith(withRunner, "", bad...); err == nil {
 			t.Errorf("%v: expected an error", bad)
 		}
 	}
+	c.wantLeaseRefusals()
+}
 
-	d, _ = deps(t, st, blobs, "")
-	d.Maintenance = func(context.Context, time.Time) (jobs.Report, error) { return jobs.Report{}, jobs.ErrLeaseHeld }
-	if err := admin.Run(ctx, []string{"maintenance", "run"}, d); err == nil || !strings.Contains(err.Error(), "try again") {
-		t.Fatalf("err = %v, want advice to try again", err)
+// wantLeaseRefusals checks a held maintenance lease is reported with advice,
+// and with its expiry when the runner knows it.
+func (c *cliEnv) wantLeaseRefusals() {
+	c.t.Helper()
+	held := func(err error) func(*admin.Deps) {
+		return func(d *admin.Deps) {
+			d.Maintenance = func(context.Context, time.Time) (jobs.Report, error) { return jobs.Report{}, err }
+		}
+	}
+	_, err := c.runWith(held(jobs.ErrLeaseHeld), "", "maintenance", "run")
+	if err == nil || !strings.Contains(err.Error(), "try again") {
+		c.t.Fatalf("err = %v, want advice to try again", err)
 	}
 
 	// When the runner knows how long the lease holds, the refusal says so.
 	until := time.Now().Add(7 * time.Minute).UTC().Truncate(time.Second)
-	d, _ = deps(t, st, blobs, "")
-	d.Maintenance = func(context.Context, time.Time) (jobs.Report, error) {
-		return jobs.Report{}, &jobs.LeaseHeldError{Until: until}
-	}
-	err := admin.Run(ctx, []string{"maintenance", "run"}, d)
+	_, err = c.runWith(held(&jobs.LeaseHeldError{Until: until}), "", "maintenance", "run")
 	if err == nil || !strings.Contains(err.Error(), "until "+until.Format(time.RFC3339)) || !strings.Contains(err.Error(), "try again") {
-		t.Fatalf("err = %v, want the lease's expiry %s and advice to try again", err, until.Format(time.RFC3339))
+		c.t.Fatalf("err = %v, want the lease's expiry %s and advice to try again", err, until.Format(time.RFC3339))
 	}
 }
