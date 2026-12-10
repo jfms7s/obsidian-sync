@@ -182,24 +182,13 @@ func (s *Service) verifyBothFactors(ctx context.Context, userID, password, code 
 	if st.Secret == nil {
 		return errTOTPOff
 	}
-	user, err := s.st.UserByID(ctx, userID)
-	if err != nil {
-		return fmt.Errorf("look up user: %w", err)
-	}
-	ok, err := s.checkPassword(ctx, password, user.PasswordHash)
-	if errors.Is(err, ErrRateLimited) {
+	if err := s.checkAccountPassword(ctx, userID, password); err != nil {
 		return err
-	}
-	if err != nil {
-		return fmt.Errorf("verify password: %w", err)
-	}
-	if !ok {
-		return ErrWrongPassword
 	}
 	if code == "" {
 		return ErrCodeRequired
 	}
-	ok, err = s.checkSecondFactor(ctx, userID, st, code)
+	ok, err := s.checkSecondFactor(ctx, userID, st, code)
 	if err != nil {
 		return err
 	}
@@ -207,5 +196,22 @@ func (s *Service) verifyBothFactors(ctx context.Context, userID, password, code 
 		return ErrWrongCode
 	}
 	s.limiter.Reset(key)
+	return nil
+}
+
+// checkAccountPassword is the password half of verifyBothFactors: ErrWrongPassword
+// unless password is the account's.
+func (s *Service) checkAccountPassword(ctx context.Context, userID, password string) error {
+	user, err := s.st.UserByID(ctx, userID)
+	if err != nil {
+		return fmt.Errorf("look up user: %w", err)
+	}
+	ok, err := s.verifyStoredPassword(ctx, password, user.PasswordHash)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return ErrWrongPassword
+	}
 	return nil
 }

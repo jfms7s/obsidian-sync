@@ -238,55 +238,89 @@ func (s *Service) login(ctx context.Context, req LoginRequest) (LoginResult, err
 	if err != nil {
 		return LoginResult{}, err
 	}
-	user, err := s.st.UserByUsername(ctx, strings.TrimSpace(req.Username))
-	if errors.Is(err, store.ErrNotFound) {
-		// Spend the same time as a real check so unknown usernames don't show.
-		if _, err := s.checkPassword(ctx, req.Password, s.dummyHash); errors.Is(err, ErrRateLimited) {
-			return LoginResult{}, err
-		}
-		return LoginResult{}, ErrInvalidCredentials
-	}
+	user, err := s.userForLogin(ctx, req)
 	if err != nil {
-		return LoginResult{}, fmt.Errorf("look up user: %w", err)
-	}
-	ok, err := s.checkPassword(ctx, req.Password, user.PasswordHash)
-	if errors.Is(err, ErrRateLimited) {
 		return LoginResult{}, err
 	}
+	ok, err := s.verifyStoredPassword(ctx, req.Password, user.PasswordHash)
 	if err != nil {
-		return LoginResult{}, fmt.Errorf("verify password: %w", err)
+		return LoginResult{}, err
 	}
 	if !ok {
 		return LoginResult{}, ErrInvalidCredentials
 	}
-	// The second factor, only once the password is known right: a code sent
-	// with a wrong password is neither checked nor spent. Both failures give
-	// the same answer, and neither gives the attempt back.
-	totp, err := s.st.TOTP(ctx, user.ID)
-	if err != nil {
-		return LoginResult{}, fmt.Errorf("load second factor: %w", err)
-	}
-	if totp.Secret != nil {
-		if strings.TrimSpace(req.TOTPCode) == "" {
-			return LoginResult{}, ErrSecondFactorRequired
-		}
-		ok, err := s.checkSecondFactor(ctx, user.ID, totp, req.TOTPCode)
-		if err != nil {
-			return LoginResult{}, err
-		}
-		if !ok {
-			return LoginResult{}, ErrInvalidCredentials
-		}
+	if err := s.requireSecondFactor(ctx, user.ID, req.TOTPCode); err != nil {
+		return LoginResult{}, err
 	}
 	s.limiter.Reset(key)
+	return s.openDevice(ctx, user.ID, req)
+}
 
+// userForLogin looks up the account req names. An unknown name spends the
+// same time as a real check, so unknown usernames don't show, and then
+// answers as a wrong password does.
+func (s *Service) userForLogin(ctx context.Context, req LoginRequest) (store.User, error) {
+	user, err := s.st.UserByUsername(ctx, strings.TrimSpace(req.Username))
+	if errors.Is(err, store.ErrNotFound) {
+		if _, err := s.checkPassword(ctx, req.Password, s.dummyHash); errors.Is(err, ErrRateLimited) {
+			return store.User{}, err
+		}
+		return store.User{}, ErrInvalidCredentials
+	}
+	if err != nil {
+		return store.User{}, fmt.Errorf("look up user: %w", err)
+	}
+	return user, nil
+}
+
+// verifyStoredPassword checks password against an account's stored hash.
+// ErrRateLimited (the server is saturated) passes through; any other failure
+// is an internal error, not a wrong password.
+func (s *Service) verifyStoredPassword(ctx context.Context, password, encoded string) (bool, error) {
+	ok, err := s.checkPassword(ctx, password, encoded)
+	if errors.Is(err, ErrRateLimited) {
+		return false, err
+	}
+	if err != nil {
+		return false, fmt.Errorf("verify password: %w", err)
+	}
+	return ok, nil
+}
+
+// requireSecondFactor is the second factor of a login, asked only once the
+// password is known right: a code sent with a wrong password is neither
+// checked nor spent. Both failures give the same answer, and neither gives
+// the attempt back.
+func (s *Service) requireSecondFactor(ctx context.Context, userID, code string) error {
+	totp, err := s.st.TOTP(ctx, userID)
+	if err != nil {
+		return fmt.Errorf("load second factor: %w", err)
+	}
+	if totp.Secret == nil {
+		return nil
+	}
+	if strings.TrimSpace(code) == "" {
+		return ErrSecondFactorRequired
+	}
+	ok, err := s.checkSecondFactor(ctx, userID, totp, code)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return ErrInvalidCredentials
+	}
+	return nil
+}
+
+// openDevice registers the signed-in device and returns its token.
+func (s *Service) openDevice(ctx context.Context, userID string, req LoginRequest) (LoginResult, error) {
 	token, hash, err := NewToken()
 	if err != nil {
 		return LoginResult{}, err
 	}
 	dev := store.Device{
 		ID:       ids.New(),
-		UserID:   user.ID,
+		UserID:   userID,
 		Name:     clean(req.DeviceName, "unnamed device", 100),
 		Platform: clean(req.Platform, "unknown", 32),
 	}
