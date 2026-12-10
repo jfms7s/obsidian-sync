@@ -183,18 +183,30 @@ async function finishSetup(state: LocalState, pending: PendingKeySetup): Promise
  */
 export async function keyStatus(state: LocalState, api: ApiClient, session: Session): Promise<KeyStatus> {
   const bundle = await api.getKeyBundle();
+  if (await finishPendingSetupOnServer(state, api, session, bundle)) return 'unlocked';
+  return storedKeyStatus(state, session, bundle);
+}
+
+const isWrongPassword = (err: unknown): boolean => err instanceof ApiError && err.code === ErrorCode.WRONG_PASSWORD;
+
+/** Finishes this account's unfinished setup when its bundle is on the server (see keyStatus); whether it did. */
+async function finishPendingSetupOnServer(state: LocalState, api: ApiClient, session: Session, bundle: KeyBundleFields | null): Promise<boolean> {
   const pending = await state.getPendingKeySetup();
-  if (pending && pending.userId === session.userId && !pending.uploaded && bundle && samePublicKeys(bundle, pending.bundle)) {
-    try {
-      await api.putKeyBundle(pending.bundle);
-      await finishSetup(state, pending);
-      return 'unlocked';
-    } catch (err) {
-      if (!(err instanceof ApiError && err.code === ErrorCode.WRONG_PASSWORD)) throw err;
-      // Same keys, but another bundle (another device re-uploaded them): these recovery words are not valid.
-      await state.clearPendingKeySetup();
-    }
+  if (!(pending && pending.userId === session.userId && !pending.uploaded && bundle && samePublicKeys(bundle, pending.bundle))) return false;
+  try {
+    await api.putKeyBundle(pending.bundle);
+    await finishSetup(state, pending);
+    return true;
+  } catch (err) {
+    if (!isWrongPassword(err)) throw err;
+    // Same keys, but another bundle (another device re-uploaded them): these recovery words are not valid.
+    await state.clearPendingKeySetup();
+    return false;
   }
+}
+
+/** The status from the keys stored here; keys that are not this account's or do not match the server's bundle are dropped. */
+async function storedKeyStatus(state: LocalState, session: Session, bundle: KeyBundleFields | null): Promise<KeyStatus> {
   const stored = await state.getUserKeys();
   if (stored) {
     const keys = userKeysFromSecrets(stored.encPriv, stored.signSeed);
@@ -241,43 +253,59 @@ async function passphraseOpens(bundle: KeyBundleFields, userId: string, passphra
 export async function setupKeys(
   state: LocalState, api: ApiClient, session: Session, passphrase: string, random: Random = cryptoRandom, params: Argon2Params = DEFAULT_ARGON2,
 ): Promise<{ recoveryWords: string; keys: UserKeys }> {
-  let pending = await state.getPendingKeySetup();
-  if (pending && pending.userId !== session.userId) {
-    await state.clearPendingKeySetup();
-    pending = undefined;
-  }
+  let pending = await ownPendingSetup(state, session);
   if (pending && !pending.uploaded && !(await passphraseOpens(pending.bundle, session.userId, passphrase))) {
-    const onServer = await api.getKeyBundle();
-    if (onServer && samePublicKeys(onServer, pending.bundle)) {
-      await finishSetup(state, pending);
-      throw new SetupPassphraseMismatchError();
-    }
-    await state.clearPendingKeySetup();
+    await discardOrFinishEarlierAttempt(state, api, pending);
     pending = undefined;
   }
-  if (!pending) {
-    const stored = await state.getUserKeys();
-    const existing = stored && stored.userId === session.userId ? userKeysFromSecrets(stored.encPriv, stored.signSeed) : undefined;
-    const created = await createKeyBundle(session.userId, passphrase, random, params, existing);
-    pending = {
-      userId: session.userId, bundle: created.bundle, recoveryWords: created.recoveryWords, uploaded: false,
-      keys: { userId: session.userId, encPriv: created.keys.encPriv, signSeed: created.keys.signSeed },
-    };
-    await state.setPendingKeySetup(pending);
-  }
-  if (!pending.uploaded) {
-    try {
-      await api.putKeyBundle(pending.bundle);
-    } catch (err) {
-      if (err instanceof ApiError && err.code === ErrorCode.WRONG_PASSWORD) {
-        await state.clearPendingKeySetup();
-        throw new KeysAlreadySetUpError();
-      }
-      throw err;
-    }
-  }
+  pending ??= await startSetup(state, session, passphrase, random, params);
+  if (!pending.uploaded) await uploadPendingBundle(state, api, pending);
   pending = await finishSetup(state, pending);
   return { recoveryWords: pending.recoveryWords, keys: userKeysFromSecrets(pending.keys.encPriv, pending.keys.signSeed) };
+}
+
+/** The unfinished setup stored here if it is this account's; one of another account is discarded. */
+async function ownPendingSetup(state: LocalState, session: Session): Promise<PendingKeySetup | undefined> {
+  const pending = await state.getPendingKeySetup();
+  if (pending && pending.userId !== session.userId) {
+    await state.clearPendingKeySetup();
+    return undefined;
+  }
+  return pending;
+}
+
+/** An earlier attempt whose passphrase differs: finished (and reported) if it reached the server, else dropped. */
+async function discardOrFinishEarlierAttempt(state: LocalState, api: ApiClient, pending: PendingKeySetup): Promise<void> {
+  const onServer = await api.getKeyBundle();
+  if (onServer && samePublicKeys(onServer, pending.bundle)) {
+    await finishSetup(state, pending);
+    throw new SetupPassphraseMismatchError();
+  }
+  await state.clearPendingKeySetup();
+}
+
+/** Creates a bundle (reusing this account's stored keys, if any) and stores it as an unfinished setup. */
+async function startSetup(state: LocalState, session: Session, passphrase: string, random: Random, params: Argon2Params): Promise<PendingKeySetup> {
+  const stored = await state.getUserKeys();
+  const existing = stored && stored.userId === session.userId ? userKeysFromSecrets(stored.encPriv, stored.signSeed) : undefined;
+  const created = await createKeyBundle(session.userId, passphrase, random, params, existing);
+  const pending: PendingKeySetup = {
+    userId: session.userId, bundle: created.bundle, recoveryWords: created.recoveryWords, uploaded: false,
+    keys: { userId: session.userId, encPriv: created.keys.encPriv, signSeed: created.keys.signSeed },
+  };
+  await state.setPendingKeySetup(pending);
+  return pending;
+}
+
+/** Uploads the bundle; WRONG_PASSWORD means another device set up keys first. */
+async function uploadPendingBundle(state: LocalState, api: ApiClient, pending: PendingKeySetup): Promise<void> {
+  try {
+    await api.putKeyBundle(pending.bundle);
+  } catch (err) {
+    if (!isWrongPassword(err)) throw err;
+    await state.clearPendingKeySetup();
+    throw new KeysAlreadySetUpError();
+  }
 }
 
 /** Recovery words from a finished setup that the user has not confirmed yet (show them again), or null. */
