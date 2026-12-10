@@ -153,32 +153,46 @@ func (c *conn) run() error {
 		if err := c.readIdle(&f); err != nil {
 			return err
 		}
-		// Any frame, not just Ping, revalidates the token (at most once per
-		// TokenRecheckInterval), so a revoked device can't stay connected by
-		// sending other frames.
-		if time.Since(c.lastAuth) >= c.hub.opts.TokenRecheckInterval {
-			if _, err := c.hub.auth.Authenticate(c.ctx, c.token); err != nil {
-				return c.fail(err)
-			}
-			c.lastAuth = time.Now()
+		if err := c.recheckToken(); err != nil {
+			return err
 		}
-		switch m := f.Frame.(type) {
-		case *obsyncv1.ClientFrame_Subscribe:
-			now := time.Now()
-			if !c.lastSubscribe.IsZero() && now.Sub(c.lastSubscribe) < c.hub.opts.MinSubscribeInterval {
-				return c.fail(apperr.New(apperr.RateLimited, "subscribe sent too soon after the previous one"))
-			}
-			c.lastSubscribe = now
-			c.subscribe(m.Subscribe.GetVaultIds())
-		case *obsyncv1.ClientFrame_Ping:
-			c.recheckMembership()
-			pong := &obsyncv1.ServerFrame{Frame: &obsyncv1.ServerFrame_Pong{Pong: &obsyncv1.Pong{Nonce: m.Ping.GetNonce()}}}
-			if err := c.send(pong); err != nil {
-				return err
-			}
-		default:
-			return c.fail(apperr.New(apperr.Invalid, "unexpected frame"))
+		if err := c.handle(&f); err != nil {
+			return err
 		}
+	}
+}
+
+// recheckToken revalidates the token, at most once per TokenRecheckInterval.
+// Any frame, not just Ping, triggers it, so a revoked device can't stay
+// connected by sending other frames.
+func (c *conn) recheckToken() error {
+	if time.Since(c.lastAuth) < c.hub.opts.TokenRecheckInterval {
+		return nil
+	}
+	if _, err := c.hub.auth.Authenticate(c.ctx, c.token); err != nil {
+		return c.fail(err)
+	}
+	c.lastAuth = time.Now()
+	return nil
+}
+
+// handle acts on one frame received after authentication.
+func (c *conn) handle(f *obsyncv1.ClientFrame) error {
+	switch m := f.Frame.(type) {
+	case *obsyncv1.ClientFrame_Subscribe:
+		now := time.Now()
+		if !c.lastSubscribe.IsZero() && now.Sub(c.lastSubscribe) < c.hub.opts.MinSubscribeInterval {
+			return c.fail(apperr.New(apperr.RateLimited, "subscribe sent too soon after the previous one"))
+		}
+		c.lastSubscribe = now
+		c.subscribe(m.Subscribe.GetVaultIds())
+		return nil
+	case *obsyncv1.ClientFrame_Ping:
+		c.recheckMembership()
+		pong := &obsyncv1.ServerFrame{Frame: &obsyncv1.ServerFrame_Pong{Pong: &obsyncv1.Pong{Nonce: m.Ping.GetNonce()}}}
+		return c.send(pong)
+	default:
+		return c.fail(apperr.New(apperr.Invalid, "unexpected frame"))
 	}
 }
 
