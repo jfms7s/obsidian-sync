@@ -842,17 +842,22 @@ async function verifyConvergence(r: Outcome): Promise<{ files: number; conflictC
 async function liveHeads(api: ApiClient, vaultId: string): Promise<string[]> {
   for (let attempt = 1; ; attempt++) {
     try {
-      const out: string[] = [];
-      let after: Uint8Array | null = null;
-      for (;;) {
-        const page = await api.heads(vaultId, after);
-        for (const h of page.heads) if (!h.deleted) out.push(toHex(h.fileId));
-        if (!page.more || page.heads.length === 0) return out;
-        after = page.heads[page.heads.length - 1]!.fileId;
-      }
+      return await pagedLiveHeads(api, vaultId);
     } catch (err) {
       if (!(err instanceof NetworkError) || attempt >= 3) throw err;
     }
+  }
+}
+
+/** One walk over every page of the server's heads: the live ones' file ids (hex). */
+async function pagedLiveHeads(api: ApiClient, vaultId: string): Promise<string[]> {
+  const out: string[] = [];
+  let after: Uint8Array | null = null;
+  for (;;) {
+    const page = await api.heads(vaultId, after);
+    for (const h of page.heads) if (!h.deleted) out.push(toHex(h.fileId));
+    if (!page.more || page.heads.length === 0) return out;
+    after = page.heads[page.heads.length - 1]!.fileId;
   }
 }
 
