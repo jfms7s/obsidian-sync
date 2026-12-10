@@ -32,79 +32,20 @@ import (
 // sees the WebSocket notification, pulls the change, and finally the server
 // shuts down promptly while the WebSocket is still open.
 func TestEndToEnd(t *testing.T) {
-	dir := t.TempDir()
-	cfg, err := config.Load("", func(k string) string {
-		if k == "OBSYNC_DATA_DIR" {
-			return dir
-		}
-		return ""
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	a, err := app.Build(context.Background(), cfg, log, app.Options{PasswordParams: auth.FastParams})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer a.Close()
-
-	err = admin.Run(context.Background(), []string{"user", "create", "--username", "alice"}, admin.Deps{
-		Store: a.Store, Blobs: a.Blobs, DefaultQuotaBytes: cfg.DefaultQuotaBytes, Params: auth.FastParams,
-		Stdin: strings.NewReader("correct horse\n"), Stdout: io.Discard,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, stop := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- a.Serve(ctx, ln) }()
-	base := "http://" + ln.Addr().String()
-	c := &client{t: t, base: base}
+	a, cfg := buildWith(t, nil)
+	createUser(t, a, cfg, "alice", "correct horse")
+	ln, stop, done := startServe(t, a, nil)
+	c := &client{t: t, base: "http://" + ln.Addr().String()}
 
 	var login obsyncv1.LoginResponse
 	c.call("POST", "/v1/auth/login", &obsyncv1.LoginRequest{Username: "alice", Password: "correct horse", DeviceName: "e2e"}, &login, 200)
 	c.token = login.Token
+	vaultID := setUpKeysAndVault(c)
 
-	c.call("PUT", "/v1/keys", &obsyncv1.KeyBundle{
-		PublicEncKey: bytes.Repeat([]byte{1}, 32), PublicSignKey: bytes.Repeat([]byte{2}, 32),
-		PassSalt: bytes.Repeat([]byte{3}, 16), PassParams: &obsyncv1.Argon2Params{MemoryKib: 19456, Iterations: 2, Parallelism: 1},
-		PassWrapped: []byte("p"), RecoveryWrapped: []byte("r"),
-	}, nil, 204)
-
-	vaultID := ids.New()
-	c.call("POST", "/v1/vaults", &obsyncv1.CreateVaultRequest{VaultId: vaultID, EncName: []byte("n"),
-		Keys: []*obsyncv1.VaultKey{{Epoch: 0, SealedKey: []byte("a")}, {Epoch: 1, SealedKey: []byte("b")}}}, nil, 201)
-
-	ws, _, err := websocket.Dial(context.Background(), "ws://"+ln.Addr().String()+"/v1/ws", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	ws := subscribeWS(t, ln.Addr().String(), c.token, vaultID)
 	defer ws.CloseNow()
-	wsSend(t, ws, &obsyncv1.ClientFrame{Frame: &obsyncv1.ClientFrame_Auth{Auth: &obsyncv1.Auth{Token: c.token}}})
-	if f := wsRecv(t, ws); f.GetAuthOk() == nil {
-		t.Fatalf("auth reply = %v", f)
-	}
-	wsSend(t, ws, &obsyncv1.ClientFrame{Frame: &obsyncv1.ClientFrame_Subscribe{Subscribe: &obsyncv1.Subscribe{VaultIds: []string{vaultID}}}})
-	if n := wsRecv(t, ws).GetNotify(); n.GetSeq() != 0 {
-		t.Fatalf("initial notify = %v", n)
-	}
 
-	chunkID := bytes.Repeat([]byte{0xcd}, 32)
-	c.raw("PUT", "/v1/vaults/"+vaultID+"/chunks/"+hex.EncodeToString(chunkID), []byte("ciphertext"), 204)
-	var cr obsyncv1.CommitResponse
-	c.call("POST", "/v1/vaults/"+vaultID+"/commit", &obsyncv1.CommitRequest{Commits: []*obsyncv1.Commit{{
-		FileId: bytes.Repeat([]byte{1}, 32), VersionId: ids.Bytes(16), Epoch: 1, EncMeta: []byte("m"),
-		ChunkIds: [][]byte{chunkID}, Size: 10,
-	}}}, &cr, 200)
-	if !cr.Results[0].Ok {
-		t.Fatalf("commit = %v", cr.Results[0])
-	}
+	commitOneChunk(c, vaultID)
 	if n := wsRecv(t, ws).GetNotify(); n.GetSeq() != 1 {
 		t.Fatalf("live notify = %v", n)
 	}
@@ -117,13 +58,91 @@ func TestEndToEnd(t *testing.T) {
 	c.raw("GET", "/readyz", nil, 200)
 
 	stop()
+	expectServeReturns(t, done, 5*time.Second, "server did not shut down while a WebSocket was open")
+}
+
+// createUser makes a user through the admin command.
+func createUser(t *testing.T, a *app.App, cfg config.Config, username, password string) {
+	t.Helper()
+	err := admin.Run(context.Background(), []string{"user", "create", "--username", username}, admin.Deps{
+		Store: a.Store, Blobs: a.Blobs, DefaultQuotaBytes: cfg.DefaultQuotaBytes, Params: auth.FastParams,
+		Stdin: strings.NewReader(password + "\n"), Stdout: io.Discard,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// startServe serves a on a fresh loopback listener (and metricsLn, if given)
+// until stop is called; done receives Serve's result.
+func startServe(t *testing.T, a *app.App, metricsLn net.Listener) (ln net.Listener, stop context.CancelFunc, done chan error) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, stop := context.WithCancel(context.Background())
+	done = make(chan error, 1)
+	go func() { done <- a.ServeWithMetrics(ctx, ln, metricsLn) }()
+	return ln, stop, done
+}
+
+// expectServeReturns fails unless Serve returned nil within d.
+func expectServeReturns(t *testing.T, done <-chan error, d time.Duration, timeoutMsg string) {
+	t.Helper()
 	select {
 	case err := <-done:
 		if err != nil {
 			t.Fatalf("serve: %v", err)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("server did not shut down while a WebSocket was open")
+	case <-time.After(d):
+		t.Fatal(timeoutMsg)
+	}
+}
+
+// setUpKeysAndVault uploads a key bundle and creates a vault, returning its id.
+func setUpKeysAndVault(c *client) string {
+	c.call("PUT", "/v1/keys", &obsyncv1.KeyBundle{
+		PublicEncKey: bytes.Repeat([]byte{1}, 32), PublicSignKey: bytes.Repeat([]byte{2}, 32),
+		PassSalt: bytes.Repeat([]byte{3}, 16), PassParams: &obsyncv1.Argon2Params{MemoryKib: 19456, Iterations: 2, Parallelism: 1},
+		PassWrapped: []byte("p"), RecoveryWrapped: []byte("r"),
+	}, nil, 204)
+	vaultID := ids.New()
+	c.call("POST", "/v1/vaults", &obsyncv1.CreateVaultRequest{VaultId: vaultID, EncName: []byte("n"),
+		Keys: []*obsyncv1.VaultKey{{Epoch: 0, SealedKey: []byte("a")}, {Epoch: 1, SealedKey: []byte("b")}}}, nil, 201)
+	return vaultID
+}
+
+// subscribeWS opens a WebSocket, authenticates and subscribes to vaultID,
+// checking the initial notify.
+func subscribeWS(t *testing.T, addr, token, vaultID string) *websocket.Conn {
+	t.Helper()
+	ws, _, err := websocket.Dial(context.Background(), "ws://"+addr+"/v1/ws", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsSend(t, ws, &obsyncv1.ClientFrame{Frame: &obsyncv1.ClientFrame_Auth{Auth: &obsyncv1.Auth{Token: token}}})
+	if f := wsRecv(t, ws); f.GetAuthOk() == nil {
+		t.Fatalf("auth reply = %v", f)
+	}
+	wsSend(t, ws, &obsyncv1.ClientFrame{Frame: &obsyncv1.ClientFrame_Subscribe{Subscribe: &obsyncv1.Subscribe{VaultIds: []string{vaultID}}}})
+	if n := wsRecv(t, ws).GetNotify(); n.GetSeq() != 0 {
+		t.Fatalf("initial notify = %v", n)
+	}
+	return ws
+}
+
+// commitOneChunk uploads one chunk and commits a file version using it.
+func commitOneChunk(c *client, vaultID string) {
+	chunkID := bytes.Repeat([]byte{0xcd}, 32)
+	c.raw("PUT", "/v1/vaults/"+vaultID+"/chunks/"+hex.EncodeToString(chunkID), []byte("ciphertext"), 204)
+	var cr obsyncv1.CommitResponse
+	c.call("POST", "/v1/vaults/"+vaultID+"/commit", &obsyncv1.CommitRequest{Commits: []*obsyncv1.Commit{{
+		FileId: bytes.Repeat([]byte{1}, 32), VersionId: ids.Bytes(16), Epoch: 1, EncMeta: []byte("m"),
+		ChunkIds: [][]byte{chunkID}, Size: 10,
+	}}}, &cr, 200)
+	if !cr.Results[0].Ok {
+		c.t.Fatalf("commit = %v", cr.Results[0])
 	}
 }
 
@@ -263,7 +282,7 @@ func TestServeReturnsListenerError(t *testing.T) {
 	}
 	ln.Close()
 	done := make(chan error, 1)
-	go func() { done <- a.Serve(context.Background(), ln) }()
+	go func() { done <- a.ServeWithMetrics(context.Background(), ln, nil) }()
 	select {
 	case err := <-done:
 		if err == nil {

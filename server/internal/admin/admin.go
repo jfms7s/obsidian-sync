@@ -76,6 +76,19 @@ type Deps struct {
 	Now  func() time.Time
 }
 
+// commands maps "<group> <verb>" to its handler, called with the arguments
+// after the verb.
+var commands = map[string]func(ctx context.Context, args []string, d Deps) error{
+	"user create":       userCreate,
+	"user list":         func(ctx context.Context, _ []string, d Deps) error { return userList(ctx, d) },
+	"user delete":       userDelete,
+	"user set-password": userSetPassword,
+	"user totp":         userTOTP,
+	"device list":       deviceList,
+	"device revoke":     deviceRevoke,
+	"maintenance run":   maintenanceRun,
+}
+
 func Run(ctx context.Context, args []string, d Deps) error {
 	if len(args) >= 1 && args[0] == "export" {
 		return export(ctx, args[1:], d)
@@ -83,23 +96,8 @@ func Run(ctx context.Context, args []string, d Deps) error {
 	if len(args) < 2 {
 		return errUsage
 	}
-	switch args[0] + " " + args[1] {
-	case "user create":
-		return userCreate(ctx, args[2:], d)
-	case "user list":
-		return userList(ctx, d)
-	case "user delete":
-		return userDelete(ctx, args[2:], d)
-	case "user set-password":
-		return userSetPassword(ctx, args[2:], d)
-	case "user totp":
-		return userTOTP(ctx, args[2:], d)
-	case "device list":
-		return deviceList(ctx, args[2:], d)
-	case "device revoke":
-		return deviceRevoke(ctx, args[2:], d)
-	case "maintenance run":
-		return maintenanceRun(ctx, args[2:], d)
+	if cmd, ok := commands[args[0]+" "+args[1]]; ok {
+		return cmd(ctx, args[2:], d)
 	}
 	return errUsage
 }

@@ -13,7 +13,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jfms7s/obsidian-sync/server/internal/admin"
 	"github.com/jfms7s/obsidian-sync/server/internal/app"
 	"github.com/jfms7s/obsidian-sync/server/internal/auth"
 	"github.com/jfms7s/obsidian-sync/server/internal/config"
@@ -64,7 +63,7 @@ func TestMetricsOffByDefault(t *testing.T) {
 	ln, _ := net.Listen("tcp", "127.0.0.1:0")
 	ctx, stop := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- a.Serve(ctx, ln) }()
+	go func() { done <- a.ServeWithMetrics(ctx, ln, nil) }()
 	if status, _ := get(t, "http://"+ln.Addr().String()+"/metrics"); status != 404 {
 		t.Fatalf("GET /metrics on the API = %d, want 404", status)
 	}
@@ -86,25 +85,37 @@ func TestMetricsListener(t *testing.T) {
 	if a.Metrics == nil {
 		t.Fatal("metrics are off with metrics_listen set")
 	}
-	err := admin.Run(context.Background(), []string{"user", "create", "--username", "metricsuser"}, admin.Deps{
-		Store: a.Store, Blobs: a.Blobs, DefaultQuotaBytes: cfg.DefaultQuotaBytes, Params: auth.FastParams,
-		Stdin: strings.NewReader("correct horse\n"), Stdout: io.Discard,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ln, _ := net.Listen("tcp", "127.0.0.1:0")
+	createUser(t, a, cfg, "metricsuser", "correct horse")
 	mln, _ := net.Listen("tcp", "127.0.0.1:0")
 	goroutines := runtime.NumGoroutine()
-	ctx, stop := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- a.ServeWithMetrics(ctx, ln, mln) }()
+	ln, stop, done := startServe(t, a, mln)
 	base, metricsURL := "http://"+ln.Addr().String(), "http://"+mln.Addr().String()+"/metrics"
 	c := &client{t: t, base: base}
 
 	if status, _ := get(t, base+"/metrics"); status != 404 {
 		t.Fatalf("GET /metrics on the API = %d, want 404", status)
 	}
+	traffic := driveMetricsTraffic(c)
+	body := awaitFirstMaintenancePass(t, metricsURL)
+	assertMetricsCounters(t, body)
+	assertNoIdentifiers(t, a, body, traffic)
+
+	stop()
+	expectServeReturns(t, done, 10*time.Second, "Serve did not return")
+	req, _ := http.NewRequest("GET", metricsURL, nil)
+	if resp, err := http.DefaultClient.Do(req); err == nil {
+		resp.Body.Close()
+		t.Fatal("the metrics listener still answers after shutdown")
+	}
+	assertGoroutinesSettle(t, goroutines)
+}
+
+// trafficIDs are the identifiers the metrics traffic created.
+type trafficIDs struct{ deviceID, vaultID, chunk, fileID string }
+
+// driveMetricsTraffic logs in (once failing), makes a vault, moves a chunk,
+// commits (one ok, one conflict) and then exhausts the IP login budget.
+func driveMetricsTraffic(c *client) trafficIDs {
 	// One failed login, then a good one (the IP budget is 4).
 	c.call("POST", "/v1/auth/login", &obsyncv1.LoginRequest{Username: "metricsuser", Password: "wrong one"}, nil, 401)
 	var login obsyncv1.LoginResponse
@@ -127,19 +138,28 @@ func TestMetricsListener(t *testing.T) {
 		c.call("POST", "/v1/auth/login", &obsyncv1.LoginRequest{Username: "metricsuser", Password: "wrong one"}, nil, 401)
 	}
 	c.call("POST", "/v1/auth/login", &obsyncv1.LoginRequest{Username: "metricsuser", Password: "wrong one"}, nil, 429)
+	return trafficIDs{deviceID: login.DeviceId, vaultID: vaultID, chunk: hex.EncodeToString(chunk), fileID: hex.EncodeToString(fileID)}
+}
 
-	// Serve's maintenance runner makes its first pass at once.
-	var status int
+// awaitFirstMaintenancePass returns the metrics body once the maintenance
+// runner's first pass (made at once by Serve) has been counted.
+func awaitFirstMaintenancePass(t *testing.T, metricsURL string) string {
+	t.Helper()
 	var body string
 	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		var status int
 		status, body = get(t, metricsURL)
 		if status != 200 {
 			t.Fatalf("GET /metrics = %d", status)
 		}
 		if !strings.Contains(body, `obsync_maintenance_runs_total{result="ok"} 0`) || time.Now().After(deadline) {
-			break
+			return body
 		}
 	}
+}
+
+func assertMetricsCounters(t *testing.T, body string) {
+	t.Helper()
 	for _, want := range []string{
 		`obsync_build_info{version="9.9.9-test"} 1`,
 		`obsync_logins_total{result="ok"} 1`, `obsync_logins_total{result="failed"} 3`,
@@ -156,37 +176,32 @@ func TestMetricsListener(t *testing.T) {
 	if strings.Contains(body, `obsync_maintenance_last_success_timestamp_seconds 0`+"\n") {
 		t.Error("the last-success timestamp did not move")
 	}
-	// No identifier of the account, its device or its vault appears.
+}
+
+// assertNoIdentifiers checks no identifier of the account, its device or its
+// vault appears in body.
+func assertNoIdentifiers(t *testing.T, a *app.App, body string, traffic trafficIDs) {
+	t.Helper()
 	var user string
 	if u, err := a.Store.UserByUsername(context.Background(), "metricsuser"); err == nil {
 		user = u.ID
 	}
-	for _, secret := range []string{"metricsuser", user, login.DeviceId, "metrics-laptop", vaultID, hex.EncodeToString(chunk), hex.EncodeToString(fileID)} {
+	for _, secret := range []string{"metricsuser", user, traffic.deviceID, "metrics-laptop", traffic.vaultID, traffic.chunk, traffic.fileID} {
 		if secret != "" && strings.Contains(body, secret) {
 			t.Errorf("metrics contain the identifier %q", secret)
 		}
 	}
+}
 
-	stop()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("Serve did not return")
-	}
-	req, _ := http.NewRequest("GET", metricsURL, nil)
-	if resp, err := http.DefaultClient.Do(req); err == nil {
-		resp.Body.Close()
-		t.Fatal("the metrics listener still answers after shutdown")
-	}
+// assertGoroutinesSettle fails if goroutines linger after shutdown.
+func assertGoroutinesSettle(t *testing.T, before int) {
+	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
-	for runtime.NumGoroutine() > goroutines+2 && time.Now().Before(deadline) {
+	for runtime.NumGoroutine() > before+2 && time.Now().Before(deadline) {
 		time.Sleep(20 * time.Millisecond)
 	}
-	if n := runtime.NumGoroutine(); n > goroutines+2 {
-		t.Fatalf("%d goroutines after shutdown, %d before Serve", n, goroutines)
+	if n := runtime.NumGoroutine(); n > before+2 {
+		t.Fatalf("%d goroutines after shutdown, %d before Serve", n, before)
 	}
 }
 
