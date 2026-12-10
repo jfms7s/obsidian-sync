@@ -1,20 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import { ManualClock } from '../../src/util/clock';
 import { CONFLICT_COPY_PATTERN } from '../../src/util/path';
-import { makeClient, settle, type SimClient } from '../helpers/client';
-import { files, nameKeepingCollision, newUser, text } from '../helpers/fixture';
+import { makePair, settle } from '../helpers/client';
+import { files, nameKeepingCollision, text } from '../helpers/fixture';
 import { useTestServer, type TestServer } from '../helpers/server';
 
 let srv: TestServer;
 useTestServer((s) => (srv = s));
 
-/** Two devices of a fresh user on one vault. */
-async function pair(opts: { caseInsensitiveA?: boolean; caseInsensitiveB?: boolean } = {}): Promise<[SimClient, SimClient]> {
-  const user = await newUser(srv);
-  const a = await makeClient(srv, user, { name: 'Laptop', vault: 'create', caseInsensitive: opts.caseInsensitiveA ?? false });
-  const b = await makeClient(srv, user, { name: 'Phone', vault: a.vaultId, caseInsensitive: opts.caseInsensitiveB ?? false });
-  return [a, b];
-}
+const pair = (opts: { caseInsensitiveA?: boolean; caseInsensitiveB?: boolean } = {}) => makePair(srv, opts);
 
 describe('sync engine against the real server', () => {
   it('propagates creates, edits and deletes', async () => {

@@ -3,7 +3,7 @@
 import { SyncEngine } from '../../src/sync/engine';
 import type { RestartBase } from '../../src/sync/settings-files';
 import { SETTINGS_SYNC_OFF, type SettingsSyncPolicy } from '../../src/vault/config-policy';
-import { newDevice, type Device, type DeviceOptions, type User } from './fixture';
+import { newDevice, newUser, type Device, type DeviceOptions, type User } from './fixture';
 import type { TestServer } from './server';
 
 export interface SimClient extends Device {
@@ -78,6 +78,17 @@ export async function makeClient(srv: TestServer, user: User, o: ClientOptions):
 }
 
 /** Runs cycles on every client, round-robin, until a full round changes nothing and nothing is queued. */
+/** A Laptop and a Phone of a fresh user on one vault; the options say which of them are case-insensitive. */
+export async function makePair(
+  srv: TestServer,
+  opts: { caseInsensitiveA?: boolean; caseInsensitiveB?: boolean } = {},
+): Promise<[SimClient, SimClient]> {
+  const user = await newUser(srv);
+  const a = await makeClient(srv, user, { name: 'Laptop', vault: 'create', caseInsensitive: opts.caseInsensitiveA ?? false });
+  const b = await makeClient(srv, user, { name: 'Phone', vault: a.vaultId, caseInsensitive: opts.caseInsensitiveB ?? false });
+  return [a, b];
+}
+
 export async function settle(clients: SimClient[], maxRounds = 20): Promise<void> {
   for (let round = 0; round < maxRounds; round++) {
     const before = await Promise.all(clients.map(fingerprint));
