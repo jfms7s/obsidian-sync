@@ -2,12 +2,10 @@
 // backoff with jitter, Retry-After, and the errors that stop sync.
 import { IDBFactory } from 'fake-indexeddb';
 import { describe, expect, it, vi } from 'vitest';
-import { create, toBinary, type MessageInitShape } from '@bufbuild/protobuf';
 import type { ApiClient } from '../../src/api/client';
 import { ApiError, ErrorCode, NetworkError } from '../../src/api/errors';
-import type { WebSocketFactory, WebSocketLike } from '../../src/api/hub';
+import type { WebSocketFactory } from '../../src/api/hub';
 import type { ChangesPage, HeadsPage, RemoteVersion } from '../../src/api/types';
-import { ServerFrameSchema } from '../../src/gen/obsync/v1/obsync_pb';
 import { encryptMeta, fileIdFor } from '../../src/crypto/objects';
 import { buildKeyring, epochKeys, MissingEpochKeyError } from '../../src/crypto/vaultkeys';
 import { LocalState } from '../../src/state/store';
@@ -17,6 +15,7 @@ import { toHex } from '../../src/util/bytes';
 import { ManualClock } from '../../src/util/clock';
 import { seededRandom } from '../../src/util/random';
 import { MemoryAdapter } from '../../src/vault/memory';
+import { FakeSocket as HubSocket } from '../helpers/fake-socket';
 
 type Step = ChangesPage | Error;
 
@@ -113,26 +112,6 @@ describe('engine loop', () => {
     await engine.stop();
   });
 });
-
-/** A hub socket the test speaks for: open() accepts the connection, serverSends a frame. */
-class HubSocket implements WebSocketLike {
-  binaryType = 'blob';
-  readyState = 0;
-  onopen: ((ev: unknown) => void) | null = null;
-  onmessage: ((ev: { data: unknown }) => void) | null = null;
-  onclose: ((ev: unknown) => void) | null = null;
-  onerror: ((ev: unknown) => void) | null = null;
-  send(): void {}
-  close(): void {}
-  open(): void {
-    this.readyState = 1;
-    this.onopen?.({});
-  }
-  serverSends(frame: MessageInitShape<typeof ServerFrameSchema>['frame']): void {
-    const b = toBinary(ServerFrameSchema, create(ServerFrameSchema, { frame }));
-    this.onmessage?.({ data: b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) });
-  }
-}
 
 describe('a lost vault', () => {
   const lost = { type: 'notice', code: 'VAULT_LOST', persistent: true, message: 'the vault was deleted or this account no longer has access to it' };
