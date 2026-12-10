@@ -3,15 +3,15 @@ import { describe, expect, it, vi } from 'vitest';
 import { InvalidIgnorePatternError } from '../../src/vault/ignore';
 import { createEngineLock } from '../../src/shell/engine-lock';
 import { HistoryController } from '../../src/shell/history-controller';
-import { ShellController, type ShellOptions } from '../../src/shell/controller';
+import { ShellController } from '../../src/shell/controller';
 import { SyncEngine } from '../../src/sync/engine';
 import type { EngineEvent } from '../../src/sync/events';
 import type { EngineLock } from '../../src/shell/engine-lock';
 import type { LocalState } from '../../src/state/store';
-import { makeClient, settle } from '../helpers/client';
+import { settle } from '../helpers/client';
 import { files, newDevice, newUser, text, type Device } from '../helpers/fixture';
 import type { FetchLike } from '../../src/api/client';
-import { controllerFor } from '../helpers/shell';
+import { controllerFor, laptopAndPhone, laptopWithLock } from '../helpers/shell';
 import { useTestServer, type TestServer } from '../helpers/server';
 
 let srv: TestServer;
@@ -69,9 +69,7 @@ function gatedRead(state: LocalState, key: 'getSession' | 'ignoreGlobs'): { stat
 
 describe('ShellController', () => {
   it('starts the engine of a set-up device and syncs it with another device', async () => {
-    const user = await newUser(srv);
-    const dev = await newDevice(srv, user, { name: 'Laptop', vault: 'create' });
-    const other = await makeClient(srv, user, { name: 'Phone', vault: dev.vaultId });
+    const { dev, other } = await laptopAndPhone(srv);
     const c = controllerFor(dev);
     const events: EngineEvent[] = [];
     c.on((e) => events.push(e));
@@ -168,10 +166,7 @@ describe('ShellController', () => {
   });
 
   it('returns from a second concurrent stop only once the engine has stopped and the lock is free', async () => {
-    const user = await newUser(srv);
-    const dev = await newDevice(srv, user, { name: 'Laptop', vault: 'create' });
-    const lock = createEngineLock('vault', { locks: null, registry: new Map() });
-    const c = controllerFor(dev, { lock });
+    const { lock, c } = await laptopWithLock(srv);
     await c.start();
     const engine = c.engine!;
     const finishStop = slowStop(engine);
@@ -190,10 +185,7 @@ describe('ShellController', () => {
   });
 
   it('leaves no engine running and the lock free after stop, start, stop', async () => {
-    const user = await newUser(srv);
-    const dev = await newDevice(srv, user, { name: 'Laptop', vault: 'create' });
-    const lock = createEngineLock('vault', { locks: null, registry: new Map() });
-    const c = controllerFor(dev, { lock });
+    const { lock, c } = await laptopWithLock(srv);
     await c.start();
     const engine = c.engine!;
     const finishStop = slowStop(engine);
@@ -231,9 +223,7 @@ describe('ShellController', () => {
   });
 
   it('applies ignore rules saved while a start is in progress', async () => {
-    const user = await newUser(srv);
-    const dev = await newDevice(srv, user, { name: 'Laptop', vault: 'create' });
-    const other = await makeClient(srv, user, { name: 'Phone', vault: dev.vaultId });
+    const { dev, other } = await laptopAndPhone(srv);
     const { state, open } = gatedRead(dev.state, 'ignoreGlobs');
     const c = controllerFor(dev, { state });
     const starting = c.start();
@@ -252,10 +242,7 @@ describe('ShellController', () => {
   });
 
   it('detaches the engine and gives the lock back when the engine fails to start', async () => {
-    const user = await newUser(srv);
-    const dev = await newDevice(srv, user, { name: 'Laptop', vault: 'create' });
-    const lock = createEngineLock('vault', { locks: null, registry: new Map() });
-    const c = controllerFor(dev, { lock });
+    const { lock, c } = await laptopWithLock(srv);
     const events: EngineEvent[] = [];
     c.on((e) => events.push(e));
     let failed: SyncEngine | null = null;
@@ -277,9 +264,7 @@ describe('ShellController', () => {
   });
 
   it('does not sync the configuration folder, whatever it is called, and applies the user\'s ignore rules', async () => {
-    const user = await newUser(srv);
-    const dev = await newDevice(srv, user, { name: 'Laptop', vault: 'create' });
-    const other = await makeClient(srv, user, { name: 'Phone', vault: dev.vaultId });
+    const { dev, other } = await laptopAndPhone(srv);
     const c = controllerFor(dev, { configDir: '.obsidian-mobile' });
     await c.start();
     await dev.adapter.write('.obsidian-mobile/app.json', text('{}'));
@@ -320,9 +305,7 @@ describe('ignore rules saved during the first sync', () => {
   const onServer = (adapter: Device['adapter'], prefix: string) => Object.keys(files(adapter)).filter((p) => p.startsWith(prefix)).length;
 
   it('(a) saved while the start holds the lock: nothing under the folder is uploaded', async () => {
-    const user = await newUser(srv);
-    const dev = await newDevice(srv, user, { name: 'Laptop', vault: 'create' });
-    const other = await makeClient(srv, user, { name: 'Phone', vault: dev.vaultId });
+    const { dev, other } = await laptopAndPhone(srv);
     await bigVault(dev);
     const { state, open } = gatedRead(dev.state, 'ignoreGlobs');
     const c = controllerFor(dev, { state });
@@ -340,9 +323,7 @@ describe('ignore rules saved during the first sync', () => {
   }, 60_000);
 
   it('(b) saved while the first upload round runs: commits already under way land, nothing is uploaded after', async () => {
-    const user = await newUser(srv);
-    const dev = await newDevice(srv, user, { name: 'Laptop', vault: 'create' });
-    const other = await makeClient(srv, user, { name: 'Phone', vault: dev.vaultId });
+    const { dev, other } = await laptopAndPhone(srv);
     await bigVault(dev);
     let saving: Promise<unknown> | null = null;
     let c!: ShellController;

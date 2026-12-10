@@ -4,17 +4,16 @@
 import { describe, expect, it } from 'vitest';
 import { openSyncSession } from '../../src/services/session';
 import { defaultSettingsSyncPolicy, type SettingsSyncPolicy } from '../../src/vault/config-policy';
-import { files, newDevice, newUser, text, type User } from '../helpers/fixture';
+import { files, newUser, text, type User } from '../helpers/fixture';
 import { makeClient, settle } from '../helpers/client';
+import { laptopAndPhone } from '../helpers/shell';
 import { useTestServer, type TestServer } from '../helpers/server';
 
 let srv: TestServer;
 useTestServer((s) => (srv = s));
 
 it('ignores the vault\'s configuration folder under its real name', async () => {
-  const user = await newUser(srv);
-  const dev = await newDevice(srv, user, { name: 'Laptop', vault: 'create' });
-  const other = await makeClient(srv, user, { name: 'Phone', vault: dev.vaultId });
+  const { dev, other } = await laptopAndPhone(srv);
   const r = await openSyncSession({ state: dev.state, adapter: dev.adapter, webSocket: null, fetch: dev.net.fetch, clock: dev.clock, random: dev.random, autoRun: false, configDir: '.obsidian-mobile' });
   if (!r.ok) throw new Error(r.reason);
   await dev.adapter.write('.obsidian-mobile/workspace.json', text('{}'));

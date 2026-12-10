@@ -5,8 +5,8 @@ import { fileIdFor } from '../../src/crypto/objects';
 import { HOLD_MIN_FILES } from '../../src/sync/deletion-hold';
 import { serverRemovals } from '../../src/sync/server-removal';
 import { toHex } from '../../src/util/bytes';
-import { makeClient, settle } from '../helpers/client';
-import { files, newDevice, newUser, text, type Device } from '../helpers/fixture';
+import { settle } from '../helpers/client';
+import { files, text, type Device } from '../helpers/fixture';
 import { startedLaptopAndPhone } from '../helpers/shell';
 import { useTestServer, type TestServer } from '../helpers/server';
 
