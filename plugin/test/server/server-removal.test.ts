@@ -1,6 +1,6 @@
 // "Also remove these files from the server" after new ignore rules match
 // files this device already synced (server-removal.ts), against the real server.
-import { afterAll, beforeAll, describe, expect, inject, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { fileIdFor } from '../../src/crypto/objects';
 import { createEngineLock } from '../../src/shell/engine-lock';
 import { ShellController } from '../../src/shell/controller';
@@ -9,13 +9,10 @@ import { serverRemovals } from '../../src/sync/server-removal';
 import { toHex } from '../../src/util/bytes';
 import { makeClient, settle } from '../helpers/client';
 import { files, newDevice, newUser, text, type Device } from '../helpers/fixture';
-import { startServer, type TestServer } from '../helpers/server';
+import { useTestServer, type TestServer } from '../helpers/server';
 
 let srv: TestServer;
-beforeAll(async () => {
-  srv = await startServer(inject('obsyncBin'));
-});
-afterAll(() => srv?.stop());
+useTestServer((s) => (srv = s));
 
 function controllerFor(dev: Device): ShellController {
   return new ShellController({

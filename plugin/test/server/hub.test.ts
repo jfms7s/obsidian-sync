@@ -1,19 +1,15 @@
 // HubClient against the real server's WebSocket hub.
-import { afterAll, beforeAll, expect, inject, it } from 'vitest';
+import { expect, it } from 'vitest';
 import { ApiClient } from '../../src/api/client';
 import { ErrorCode } from '../../src/api/errors';
 import { defaultWebSocketFactory, HubClient } from '../../src/api/hub';
 import { hubUrl } from '../../src/api/url';
 import { systemClock } from '../../src/util/clock';
 import { seededRandom } from '../../src/util/random';
-import { startServer, type TestServer } from '../helpers/server';
+import { useTestServer, type TestServer } from '../helpers/server';
 
 let srv: TestServer;
-beforeAll(async () => {
-  srv = await startServer(inject('obsyncBin'));
-  await srv.createUser('hubuser', 'hub-password');
-});
-afterAll(() => srv?.stop());
+useTestServer((s) => (srv = s), { setup: async (s) => s.createUser('hubuser', 'hub-password') });
 
 async function until(cond: () => boolean, ms = 5000): Promise<void> {
   const end = Date.now() + ms;

@@ -1,17 +1,14 @@
 // Restoring many deleted files at once from the trash view (HistoryController.restoreMany), against the real server.
-import { afterAll, beforeAll, describe, expect, inject, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { createEngineLock } from '../../src/shell/engine-lock';
 import { ShellController } from '../../src/shell/controller';
 import { groupTrash } from '../../src/shell/history-controller';
 import { makeClient, settle } from '../helpers/client';
 import { files, newDevice, newUser, text, type Device } from '../helpers/fixture';
-import { startServer, type TestServer } from '../helpers/server';
+import { useTestServer, type TestServer } from '../helpers/server';
 
 let srv: TestServer;
-beforeAll(async () => {
-  srv = await startServer(inject('obsyncBin'));
-});
-afterAll(() => srv?.stop());
+useTestServer((s) => (srv = s));
 
 function controllerFor(dev: Device): ShellController {
   return new ShellController({

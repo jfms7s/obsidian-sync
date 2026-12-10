@@ -1,20 +1,17 @@
 // A device that syncs only some folders (the CLI's --only): nothing outside
 // them arrives, leaves, or is deleted on its account, on either side.
-import { afterAll, beforeAll, describe, expect, inject, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { NetworkError } from '../../src/api/errors';
 import { fileIdFor } from '../../src/crypto/objects';
 import { equalBytes, toHex } from '../../src/util/bytes';
 import { makeClient, settle } from '../helpers/client';
 import { files, newUser, text, type User } from '../helpers/fixture';
-import { startServer, type TestServer } from '../helpers/server';
+import { useTestServer, type TestServer } from '../helpers/server';
 import { OUTSIDE_PATH_PREFIX } from '../../src/sync/apply';
 import { ONLY_MARKER_FILE, VAULT_IGNORE_FILE as IGNORE } from '../../src/vault/ignore';
 
 let srv: TestServer;
-beforeAll(async () => {
-  srv = await startServer(inject('obsyncBin'));
-});
-afterAll(() => srv?.stop());
+useTestServer((s) => (srv = s));
 
 async function devices(user: User) {
   const a = await makeClient(srv, user, { name: 'Laptop', vault: 'create' });

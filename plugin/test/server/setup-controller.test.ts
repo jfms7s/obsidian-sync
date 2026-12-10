@@ -1,6 +1,6 @@
 // The setup controller behind the settings tab, against the real server.
 import { IDBFactory } from 'fake-indexeddb';
-import { afterAll, beforeAll, describe, expect, inject, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { KeysAlreadySetUpError, PassphraseIsPasswordError, WeakPassphraseError } from '../../src/services/account';
 import { ShellController } from '../../src/shell/controller';
 import { createEngineLock } from '../../src/shell/engine-lock';
@@ -10,13 +10,10 @@ import { MemoryAdapter } from '../../src/vault/memory';
 import { makeClient, settle } from '../helpers/client';
 import { files, newDevice, newUser, PASSPHRASE as FIXTURE_PASSPHRASE, text, type User } from '../helpers/fixture';
 import { Net } from '../helpers/net';
-import { startServer, type TestServer } from '../helpers/server';
+import { useTestServer, type TestServer } from '../helpers/server';
 
 let srv: TestServer;
-beforeAll(async () => {
-  srv = await startServer(inject('obsyncBin'));
-});
-afterAll(() => srv?.stop());
+useTestServer((s) => (srv = s));
 
 const PASSPHRASE = 'maple rocket tundra otter';
 

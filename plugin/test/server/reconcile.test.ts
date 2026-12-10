@@ -1,5 +1,5 @@
 // Reconcile (spec §5.6): catching what events missed.
-import { afterAll, beforeAll, describe, expect, inject, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { FileRecord } from '../../src/state/store';
 import { toHex } from '../../src/util/bytes';
 import { pull } from '../../src/sync/pull';
@@ -7,13 +7,10 @@ import { PushMemory, pushRound } from '../../src/sync/push';
 import { reconcile } from '../../src/sync/reconcile';
 import { ManualClock } from '../../src/util/clock';
 import { files, landedPendingOvertakenTwice, newDevice, newUser, remoteCommit, text } from '../helpers/fixture';
-import { startServer, type TestServer } from '../helpers/server';
+import { useTestServer, type TestServer } from '../helpers/server';
 
 let srv: TestServer;
-beforeAll(async () => {
-  srv = await startServer(inject('obsyncBin'));
-});
-afterAll(() => srv?.stop());
+useTestServer((s) => (srv = s));
 
 it('queues files created, changed or deleted without events', async () => {
   const d = await newDevice(srv, await newUser(srv), { name: 'D', vault: 'create' });

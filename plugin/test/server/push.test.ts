@@ -1,16 +1,13 @@
 // Push (spec §5.3) against the real server.
-import { afterAll, beforeAll, describe, expect, inject, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { decryptMeta } from '../../src/crypto/objects';
 import { pull } from '../../src/sync/pull';
 import { MAX_FILES_PER_ROUND, PushMemory, pushRound } from '../../src/sync/push';
 import { files, newDevice, newUser, text, trackChanges, type Device } from '../helpers/fixture';
-import { startServer, type TestServer } from '../helpers/server';
+import { useTestServer, type TestServer } from '../helpers/server';
 
 let srv: TestServer;
-beforeAll(async () => {
-  srv = await startServer(inject('obsyncBin'), { env: { OBSYNC_MAX_FILE_SIZE_BYTES: '100000' } });
-});
-afterAll(() => srv?.stop());
+useTestServer((s) => (srv = s), { env: { OBSYNC_MAX_FILE_SIZE_BYTES: '100000' } });
 
 async function pair(o: { maxFileBytes?: number } = {}): Promise<[Device, Device, () => Promise<void>, () => Promise<void>]> {
   const user = await newUser(srv);

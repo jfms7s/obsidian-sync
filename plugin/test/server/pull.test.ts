@@ -1,7 +1,7 @@
 // Pull and the apply table of spec §5.5, against the real server.
 import { rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, inject, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { fileIdFor } from '../../src/crypto/objects';
 import { fromHex, toHex } from '../../src/util/bytes';
 import { applyVersion } from '../../src/sync/apply';
@@ -10,13 +10,10 @@ import { newestPerFile, PREFETCH_VERSIONS, pull, resolveConflict } from '../../s
 import { PushMemory, pushRound } from '../../src/sync/push';
 import type { RemoteVersion } from '../../src/api/types';
 import { files, landedPendingOvertakenTwice, nameKeepingCollision, newDevice, newUser, remoteCommit, text, type Device } from '../helpers/fixture';
-import { startServer, type TestServer } from '../helpers/server';
+import { useTestServer, type TestServer } from '../helpers/server';
 
 let srv: TestServer;
-beforeAll(async () => {
-  srv = await startServer(inject('obsyncBin'));
-});
-afterAll(() => srv?.stop());
+useTestServer((s) => (srv = s));
 
 async function device(o: { caseInsensitive?: boolean; ignoreGlobs?: string[]; maxFileBytes?: number } = {}): Promise<Device> {
   return newDevice(srv, await newUser(srv), { name: 'Here', vault: 'create', ...o });

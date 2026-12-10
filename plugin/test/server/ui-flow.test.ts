@@ -3,7 +3,7 @@
 // setup, then a second device, then the day-to-day settings.
 import { IDBFactory } from 'fake-indexeddb';
 import type { App as RealApp } from 'obsidian';
-import { afterAll, beforeAll, beforeEach, describe, expect, inject, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { apiFor } from '../../src/services/account';
 import { unlockWithPassphrase, unlockWithRecoveryWords } from '../../src/crypto/userkeys';
 import { createEngineLock } from '../../src/shell/engine-lock';
@@ -15,14 +15,11 @@ import { MemoryAdapter } from '../../src/vault/memory';
 import { App, Modal, Notice, Plugin, Vault, type ButtonComponent, type FakeEl, type Setting, type TextComponent } from '../fakes/obsidian';
 import { Net } from '../helpers/net';
 import { newUser } from '../helpers/fixture';
-import { startServer, type TestServer } from '../helpers/server';
+import { useTestServer, type TestServer } from '../helpers/server';
 import { totpCode } from '../helpers/totp';
 
 let srv: TestServer;
-beforeAll(async () => {
-  srv = await startServer(inject('obsyncBin'));
-});
-afterAll(() => srv?.stop());
+useTestServer((s) => (srv = s));
 beforeEach(() => {
   Notice.shown = [];
   Modal.opened = [];

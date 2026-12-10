@@ -1,15 +1,12 @@
 // The device fixture and fault-injecting network the sync tests build on.
-import { afterAll, beforeAll, expect, inject, it } from 'vitest';
+import { expect, it } from 'vitest';
 import { NetworkError } from '../../src/api/errors';
 import { decryptMeta } from '../../src/crypto/objects';
 import { newDevice, newUser, remoteCommit, text } from '../helpers/fixture';
-import { startServer, type TestServer } from '../helpers/server';
+import { useTestServer, type TestServer } from '../helpers/server';
 
 let srv: TestServer;
-beforeAll(async () => {
-  srv = await startServer(inject('obsyncBin'));
-});
-afterAll(() => srv?.stop());
+useTestServer((s) => (srv = s));
 
 it('gives two devices of one user the same vault keys, and remoteCommit lands encrypted', async () => {
   const user = await newUser(srv);

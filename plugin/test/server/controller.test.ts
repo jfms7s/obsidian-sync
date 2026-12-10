@@ -1,5 +1,5 @@
 // The shell's controller and history controller, against the real server.
-import { afterAll, beforeAll, describe, expect, inject, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { InvalidIgnorePatternError } from '../../src/vault/ignore';
 import { createEngineLock } from '../../src/shell/engine-lock';
 import { HistoryController } from '../../src/shell/history-controller';
@@ -11,13 +11,10 @@ import type { LocalState } from '../../src/state/store';
 import { makeClient, settle } from '../helpers/client';
 import { files, newDevice, newUser, text, type Device } from '../helpers/fixture';
 import type { FetchLike } from '../../src/api/client';
-import { startServer, type TestServer } from '../helpers/server';
+import { useTestServer, type TestServer } from '../helpers/server';
 
 let srv: TestServer;
-beforeAll(async () => {
-  srv = await startServer(inject('obsyncBin'));
-});
-afterAll(() => srv?.stop());
+useTestServer((s) => (srv = s));
 
 const flush = () => new Promise<void>((r) => setTimeout(r, 20));
 

@@ -2,17 +2,14 @@
 // apply's read of the local file and its write), against the real server.
 // With whole-second mtimes the edit keeps the file's size and mtime, so the
 // write precondition alone cannot see it.
-import { afterAll, beforeAll, describe, expect, inject, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { pull } from '../../src/sync/pull';
 import { PushMemory, pushRound } from '../../src/sync/push';
 import { files, newDevice, newUser, text, type Device } from '../helpers/fixture';
-import { startServer, type TestServer } from '../helpers/server';
+import { useTestServer, type TestServer } from '../helpers/server';
 
 let srv: TestServer;
-beforeAll(async () => {
-  srv = await startServer(inject('obsyncBin'));
-});
-afterAll(() => srv?.stop());
+useTestServer((s) => (srv = s));
 
 async function push(d: Device, path: string, content: string): Promise<void> {
   await d.adapter.write(path, text(content));

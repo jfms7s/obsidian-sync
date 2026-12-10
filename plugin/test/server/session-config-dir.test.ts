@@ -1,18 +1,15 @@
 // The vault's configuration folder: never synced, except the settings files
 // a device's settings sync policy names (config-policy.ts), under the
 // folder's real name.
-import { afterAll, beforeAll, describe, expect, inject, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { openSyncSession } from '../../src/services/session';
 import { defaultSettingsSyncPolicy, type SettingsSyncPolicy } from '../../src/vault/config-policy';
 import { files, newDevice, newUser, text, type User } from '../helpers/fixture';
 import { makeClient, settle } from '../helpers/client';
-import { startServer, type TestServer } from '../helpers/server';
+import { useTestServer, type TestServer } from '../helpers/server';
 
 let srv: TestServer;
-beforeAll(async () => {
-  srv = await startServer(inject('obsyncBin'));
-});
-afterAll(() => srv?.stop());
+useTestServer((s) => (srv = s));
 
 it('ignores the vault\'s configuration folder under its real name', async () => {
   const user = await newUser(srv);

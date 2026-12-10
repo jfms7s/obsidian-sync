@@ -1,16 +1,13 @@
 // History, trash and restore (what plan 3's history view calls), against the real server.
-import { afterAll, beforeAll, describe, expect, inject, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { fileHistory, listTrash, NotInTrashError, PathOccupiedError, readVersion, restore, UnsyncedChangesError } from '../../src/services/history';
 import { keyringFromStored } from '../../src/services/vaults';
 import { makeClient, settle } from '../helpers/client';
 import { files, newUser, text } from '../helpers/fixture';
-import { startServer, type TestServer } from '../helpers/server';
+import { useTestServer, type TestServer } from '../helpers/server';
 
 let srv: TestServer;
-beforeAll(async () => {
-  srv = await startServer(inject('obsyncBin'));
-});
-afterAll(() => srv?.stop());
+useTestServer((s) => (srv = s));
 
 describe('history and trash', () => {
   it('lists versions, reads one, and restores an earlier version and a deleted file', async () => {

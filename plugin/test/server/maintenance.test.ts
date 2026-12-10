@@ -1,22 +1,19 @@
 // Server maintenance (history pruning, trash purge, chunk GC) end to end:
 // `obsync admin maintenance run --as-of` makes the server's data a month
 // older between two client actions.
-import { afterAll, beforeAll, describe, expect, inject, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { fileHistory, listTrash, readVersion, restore } from '../../src/services/history';
 import { keyringFromStored } from '../../src/services/vaults';
 import { makeClient, settle } from '../helpers/client';
 import { files, newUser, text } from '../helpers/fixture';
-import { startServer, type TestServer } from '../helpers/server';
+import { useTestServer, type TestServer } from '../helpers/server';
 
 const DAY = 24 * 60 * 60 * 1000;
 /** Past the default retention (30 days of history, 30 days of trash, 24 h GC grace). */
 const monthLater = () => new Date(Date.now() + 31 * DAY);
 
 let srv: TestServer;
-beforeAll(async () => {
-  srv = await startServer(inject('obsyncBin'));
-});
-afterAll(() => srv?.stop());
+useTestServer((s) => (srv = s));
 
 describe('server maintenance', () => {
   it('prunes old history: the old version is gone and restoring it fails without touching the vault', async () => {

@@ -1,15 +1,12 @@
 // The vault's .obsyncignore: synced like any file, its rules apply on every
 // device, a new device applies it before anything else arrives.
-import { afterAll, beforeAll, describe, expect, inject, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { makeClient, settle } from '../helpers/client';
 import { files, newUser, text, type User } from '../helpers/fixture';
-import { startServer, type TestServer } from '../helpers/server';
+import { useTestServer, type TestServer } from '../helpers/server';
 
 let srv: TestServer;
-beforeAll(async () => {
-  srv = await startServer(inject('obsyncBin'));
-});
-afterAll(() => srv?.stop());
+useTestServer((s) => (srv = s));
 
 const IGNORE = '.obsyncignore';
 

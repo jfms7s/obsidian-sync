@@ -1,17 +1,14 @@
 // A start, or a reconnect, reconciles once (spec §5.6): the reconcile is a
 // full heads listing and a pass over every local file, so doing it twice
 // for one event doubles the cost of every start on a phone.
-import { afterAll, beforeAll, expect, inject, it } from 'vitest';
+import { expect, it } from 'vitest';
 import { systemClock } from '../../src/util/clock';
 import { makeClient, type SimClient } from '../helpers/client';
 import { newUser } from '../helpers/fixture';
-import { startServer, type TestServer } from '../helpers/server';
+import { useTestServer, type TestServer } from '../helpers/server';
 
 let srv: TestServer;
-beforeAll(async () => {
-  srv = await startServer(inject('obsyncBin'));
-});
-afterAll(() => srv?.stop());
+useTestServer((s) => (srv = s));
 
 async function waitFor(cond: () => boolean | Promise<boolean>, ms: number): Promise<void> {
   const start = Date.now();
