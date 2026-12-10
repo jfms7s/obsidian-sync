@@ -104,17 +104,6 @@ export async function applyVersion(ctx: SyncContext, v: RemoteVersion, prefetche
 }
 
 /**
- * Applies head, a file's newest version (prefetched: its content, already
- * on its way, see pull), after first applying this
- * device's own pending commit if it is among known (other versions the
- * caller fetched: a change-log page or the file's history). That pending
- * commit landed although its response was lost, and newer versions built
- * on it overtook it; applying only the head would merge it against the
- * record from before the commit and turn this device's own edit into a
- * conflict. When adopting the commit fails, the head is left for the
- * retry of that failure. Returns whether everything was applied.
- */
-/**
  * Makes sure the server's head of a file is applied here: unless rec (the
  * file's record) already has it, or its apply failed and waits out the
  * backoff, the file's history is fetched and the head applied with it
@@ -130,6 +119,17 @@ export async function ensureHeadApplied(ctx: SyncContext, fileId: Uint8Array, he
   return true;
 }
 
+/**
+ * Applies head, a file's newest version (prefetched: its content, already
+ * on its way, see pull), after first applying this
+ * device's own pending commit if it is among known (other versions the
+ * caller fetched: a change-log page or the file's history). That pending
+ * commit landed although its response was lost, and newer versions built
+ * on it overtook it; applying only the head would merge it against the
+ * record from before the commit and turn this device's own edit into a
+ * conflict. When adopting the commit fails, the head is left for the
+ * retry of that failure. Returns whether everything was applied.
+ */
 export async function applyHead(ctx: SyncContext, head: RemoteVersion, known: readonly RemoteVersion[], prefetched?: Promise<Uint8Array>): Promise<boolean> {
   const pending = await ctx.state.getPending(toHex(head.fileId));
   if (pending && pending.versionId !== toHex(head.versionId)) {
