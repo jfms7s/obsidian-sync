@@ -95,28 +95,37 @@ func parseHash(encoded string) (p Params, salt, key []byte, err error) {
 	if !ok || version != argon2.Version {
 		return p, nil, nil, errMalformedHash
 	}
-	costs := strings.Split(parts[3], ",")
-	if len(costs) != 3 {
+	p, ok = parseCosts(parts[3])
+	if !ok {
 		return p, nil, nil, errMalformedHash
+	}
+	if salt, err = decode(parts[4]); err != nil {
+		return Params{}, nil, nil, err
+	}
+	if key, err = decode(parts[5]); err != nil {
+		return Params{}, nil, nil, err
+	}
+	p.SaltLen, p.KeyLen = uint32(len(salt)), uint32(len(key))
+	if p.validate() != nil {
+		return p, nil, nil, errMalformedHash
+	}
+	return p, salt, key, nil
+}
+
+// parseCosts reads "m=<memory>,t=<iterations>,p=<parallelism>", in that
+// order and nothing else. The lengths are filled in by the caller.
+func parseCosts(s string) (Params, bool) {
+	costs := strings.Split(s, ",")
+	if len(costs) != 3 {
+		return Params{}, false
 	}
 	m, okM := field(costs[0], "m", 32)
 	t, okT := field(costs[1], "t", 32)
 	par, okP := field(costs[2], "p", 8)
 	if !okM || !okT || !okP {
-		return p, nil, nil, errMalformedHash
+		return Params{}, false
 	}
-	if salt, err = decode(parts[4]); err != nil {
-		return p, nil, nil, err
-	}
-	if key, err = decode(parts[5]); err != nil {
-		return p, nil, nil, err
-	}
-	p = Params{Memory: uint32(m), Iterations: uint32(t), Parallelism: uint8(par),
-		SaltLen: uint32(len(salt)), KeyLen: uint32(len(key))}
-	if p.validate() != nil {
-		return p, nil, nil, errMalformedHash
-	}
-	return p, salt, key, nil
+	return Params{Memory: uint32(m), Iterations: uint32(t), Parallelism: uint8(par)}, true
 }
 
 // field parses "name=<decimal>" exactly, with no sign or trailing text.

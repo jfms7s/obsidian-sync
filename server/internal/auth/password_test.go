@@ -82,6 +82,18 @@ func TestVerifyPasswordRejectsMalformedHashes(t *testing.T) {
 		"padded b64":     "$argon2id$v=19$m=1024,t=1,p=1$" + salt + "==$" + key,
 		"argon2i":        "$argon2i$v=19$m=1024,t=1,p=1$" + salt + "$" + key,
 		"too few parts":  "$argon2id$v=19$m=1024,t=1,p=1$" + salt,
+		"too many parts": good + "$extra",
+		"no leading $":   good[1:],
+		"empty input":    "",
+		"no version":     "$argon2id$m=1024,t=1,p=1$" + salt + "$" + key,
+		"empty digits":   "$argon2id$v=19$m=,t=1,p=1$" + salt + "$" + key,
+		"wrong name":     "$argon2id$v=19$n=1024,t=1,p=1$" + salt + "$" + key,
+		"too few costs":  "$argon2id$v=19$m=1024,t=1$" + salt + "$" + key,
+		"m overflows":    "$argon2id$v=19$m=4294967296,t=1,p=1$" + salt + "$" + key,
+		"bad salt chars": "$argon2id$v=19$m=1024,t=1,p=1$" + salt[:4] + "!" + salt[5:] + "$" + key,
+		"bad key chars":  "$argon2id$v=19$m=1024,t=1,p=1$" + salt + "$" + key[:4] + "!" + key[5:],
+		"padded key":     "$argon2id$v=19$m=1024,t=1,p=1$" + salt + "$" + key + "=",
+		"empty key":      "$argon2id$v=19$m=1024,t=1,p=1$" + salt + "$",
 	} {
 		t.Run(name, func(t *testing.T) {
 			defer func() {

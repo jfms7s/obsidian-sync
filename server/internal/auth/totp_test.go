@@ -29,41 +29,67 @@ func TestTOTPRFC6238Vectors(t *testing.T) {
 	}
 }
 
-func TestVerifyTOTPWindowAndReplay(t *testing.T) {
-	secret := []byte("12345678901234567890")
-	now := time.Unix(1234567890, 0)
-	cur := auth.TOTPStep(now)
-	code := func(step int64) string { return auth.TOTPCode(secret, step) }
+// totpFixture is the RFC 6238 secret at a fixed time, with the code for any step.
+type totpFixture struct {
+	secret []byte
+	now    time.Time
+	cur    int64
+}
 
+func newTOTPFixture() totpFixture {
+	now := time.Unix(1234567890, 0)
+	return totpFixture{secret: []byte("12345678901234567890"), now: now, cur: auth.TOTPStep(now)}
+}
+
+func (f totpFixture) code(step int64) string { return auth.TOTPCode(f.secret, step) }
+
+func (f totpFixture) verify(code string, last int64) (int64, bool) {
+	return auth.VerifyTOTP(f.secret, code, f.now, last)
+}
+
+func TestVerifyTOTPWindowAndReplay(t *testing.T) {
+	f := newTOTPFixture()
+	t.Run("window", func(t *testing.T) { testTOTPWindow(t, f) })
+	t.Run("replay", func(t *testing.T) { testTOTPReplay(t, f) })
+	t.Run("malformed", func(t *testing.T) { testTOTPMalformed(t, f) })
+}
+
+func testTOTPWindow(t *testing.T, f totpFixture) {
 	for _, d := range []int64{-1, 0, 1} {
-		step, ok := auth.VerifyTOTP(secret, code(cur+d), now, 0)
-		if !ok || step != cur+d {
+		step, ok := f.verify(f.code(f.cur+d), 0)
+		if !ok || step != f.cur+d {
 			t.Errorf("step %+d: ok=%v step=%d", d, ok, step)
 		}
 	}
 	for _, d := range []int64{-2, 2, 10} {
-		if _, ok := auth.VerifyTOTP(secret, code(cur+d), now, 0); ok {
+		if _, ok := f.verify(f.code(f.cur+d), 0); ok {
 			t.Errorf("step %+d accepted; only one step either side is", d)
 		}
 	}
-	// A step at or below the last accepted one is a replay.
-	if _, ok := auth.VerifyTOTP(secret, code(cur), now, cur); ok {
+}
+
+// A step at or below the last accepted one is a replay.
+func testTOTPReplay(t *testing.T, f totpFixture) {
+	if _, ok := f.verify(f.code(f.cur), f.cur); ok {
 		t.Error("the last accepted step was accepted again")
 	}
-	if _, ok := auth.VerifyTOTP(secret, code(cur-1), now, cur); ok {
+	if _, ok := f.verify(f.code(f.cur-1), f.cur); ok {
 		t.Error("an older step was accepted after a newer one")
 	}
-	if step, ok := auth.VerifyTOTP(secret, code(cur+1), now, cur); !ok || step != cur+1 {
+	if step, ok := f.verify(f.code(f.cur+1), f.cur); !ok || step != f.cur+1 {
 		t.Error("the next step was refused")
 	}
+}
+
+func testTOTPMalformed(t *testing.T, f totpFixture) {
 	for _, bad := range []string{"", "12345", "1234567", "abcdef", "２８７０８２", "+12345"} {
-		if _, ok := auth.VerifyTOTP(secret, bad, now, 0); ok {
+		if _, ok := f.verify(bad, 0); ok {
 			t.Errorf("%q accepted", bad)
 		}
 	}
 	// Spaces, as apps show the code ("123 456") or as a paste brings them, are fine.
-	c := code(cur)
-	if _, ok := auth.VerifyTOTP(secret, " "+c[:3]+" "+c[3:]+" ", now, 0); !ok {
+	c := f.code(f.cur)
+	if _, ok := f.verify(" "+c[:3]+" "+c[3:]+" ", 0); !ok {
 		t.Error("a code written with spaces was refused")
 	}
 }
