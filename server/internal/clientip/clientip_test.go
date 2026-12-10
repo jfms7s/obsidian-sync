@@ -46,16 +46,16 @@ func TestResolve(t *testing.T) {
 		{"XFF bracketed v6 with port", proxied, req("10.0.0.2:80", "[2001:db8::1]:5555"), "2001:db8::/56", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			key, untrustedFF := tc.res.Key(tc.r)
+			key, _, untrustedFF := tc.res.Keys(tc.r)
 			if key != tc.want || untrustedFF != tc.untrustedFF {
-				t.Fatalf("Key = %q, %v; want %q, %v", key, untrustedFF, tc.want, tc.untrustedFF)
+				t.Fatalf("Keys = %q, %v; want %q, %v", key, untrustedFF, tc.want, tc.untrustedFF)
 			}
 		})
 	}
 }
 
 func TestUnparsableRemoteAddr(t *testing.T) {
-	key, _ := clientip.New(nil).Key(req("pipe"))
+	key, _, _ := clientip.New(nil).Keys(req("pipe"))
 	if key != "pipe" {
 		t.Fatalf("key = %q", key)
 	}
