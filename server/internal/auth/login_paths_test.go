@@ -193,7 +193,9 @@ func TestLoginWrongPasswordDoesNotSpendTheCode(t *testing.T) {
 	}
 }
 
-// A successful login gives its attempt back, but only after the second factor.
+// A successful login gives its attempt back. (That a failed second factor
+// does not is pinned by TestSecondFactorFailuresCountTowardLockout and
+// TestLoginSecondFactorStoreFailureKeepsTheAttemptSpent.)
 func TestLoginSuccessGivesTheAttemptBack(t *testing.T) {
 	f := newFaultyService(t)
 	for i := 0; i < 12; i++ {

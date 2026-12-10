@@ -100,10 +100,10 @@ func parseHash(encoded string) (p Params, salt, key []byte, err error) {
 		return p, nil, nil, errMalformedHash
 	}
 	if salt, err = decode(parts[4]); err != nil {
-		return p, nil, nil, err
+		return Params{}, nil, nil, err
 	}
 	if key, err = decode(parts[5]); err != nil {
-		return p, nil, nil, err
+		return Params{}, nil, nil, err
 	}
 	p.SaltLen, p.KeyLen = uint32(len(salt)), uint32(len(key))
 	if p.validate() != nil {
