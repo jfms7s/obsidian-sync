@@ -112,6 +112,9 @@ describe('noticeFor', () => {
     expect(view({ code: 'COMMIT_REJECTED' })).toBe('Obsync: the server refused a file; it is not synced until it changes.');
     expect(view({ code: 'PATH_COLLISION', path: 'docs', conflictPath: 'docs (c)' })).toBe('Obsync: docs could not keep its name here, so it was saved as docs (c).');
     expect(view({ code: 'NOPE' as never })).toBe('Obsync: something needs attention (NOPE).');
+    for (const code of ['constructor', 'toString', '__proto__', 'hasOwnProperty']) {
+      expect(view({ code: code as never })).toBe(`Obsync: something needs attention (${code}).`);
+    }
   });
 
   it('says what to do when the device is signed out or loses the vault', () => {

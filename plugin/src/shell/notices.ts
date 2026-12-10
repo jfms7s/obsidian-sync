@@ -16,7 +16,8 @@ export function noticeFor(e: EngineEvent): NoticeView | null {
   }
   if (e.type !== 'notice') return null;
   // Typed as a full Record so a new NoticeCode fails to compile until it has words; a code from elsewhere still gets the fallback.
-  const words = NOTICE_TEXT[e.code] as ((n: NoticeEvent) => string) | undefined;
+  // Own keys only: an unknown code such as 'constructor' must not find an Object method.
+  const words = Object.hasOwn(NOTICE_TEXT, e.code) ? NOTICE_TEXT[e.code] : undefined;
   const message = words ? words(e) : `something needs attention (${String(e.code)}).`;
   return { message: `Obsync: ${message}`, timeoutMs: e.persistent ? 0 : TIMEOUT_MS };
 }
