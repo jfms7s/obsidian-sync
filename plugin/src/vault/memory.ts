@@ -6,7 +6,7 @@ import type { Clock } from '../util/clock';
 import { systemClock } from '../util/clock';
 import type { AdapterEvent, Expect, FileStat, VaultAdapter } from './adapter';
 
-export interface MemoryAdapterOptions {
+interface MemoryAdapterOptions {
   /**
    * Keep whole-second mtimes, like FAT or Obsidian's mobile adapter: two
    * writes within one second share an mtime, so an `expect` precondition

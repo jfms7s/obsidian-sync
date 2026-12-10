@@ -16,7 +16,7 @@ export interface RequestResult {
 
 export type RequestFn = (param: RequestUrlParam) => Promise<RequestResult>;
 
-export interface TransportOptions {
+interface TransportOptions {
   request?: RequestFn;
   clock?: Clock;
   /** Most requests are small; this is how long they may take. */
@@ -25,8 +25,8 @@ export interface TransportOptions {
   longTimeoutMs?: number;
 }
 
-export const DEFAULT_TIMEOUT_MS = 60_000;
-export const DEFAULT_LONG_TIMEOUT_MS = 300_000;
+const DEFAULT_TIMEOUT_MS = 60_000;
+const DEFAULT_LONG_TIMEOUT_MS = 300_000;
 const BIG_BODY_BYTES = 1 << 20;
 
 function withTimeout<T>(call: Promise<T>, ms: number, clock: Clock, what: string): Promise<T> {

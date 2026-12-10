@@ -8,7 +8,7 @@ export function req<T>(r: IDBRequest<T>): Promise<T> {
   });
 }
 
-export function done(t: IDBTransaction): Promise<void> {
+function done(t: IDBTransaction): Promise<void> {
   return new Promise((resolve, reject) => {
     t.oncomplete = () => resolve();
     t.onabort = () => reject(t.error ?? new Error('IndexedDB transaction aborted'));

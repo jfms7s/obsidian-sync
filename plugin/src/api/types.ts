@@ -1,8 +1,8 @@
 // The client's view of protocol messages: plain objects with numbers where
 // the wire has 64-bit integers (seqs and sizes stay far below 2^53).
-import type { Argon2Params, KeyBundleFields } from '../crypto/userkeys';
+import type { KeyBundleFields } from '../crypto/userkeys';
 
-export type { Argon2Params, KeyBundleFields };
+export type { KeyBundleFields };
 
 export interface LoginResult {
   token: string;

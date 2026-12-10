@@ -8,7 +8,7 @@ import { KeysAlreadySetUpError, PassphraseIsPasswordError, SetupPassphraseMismat
 import { NotInTrashError, PathOccupiedError, UnsyncedChangesError } from '../services/history';
 import { errorMessage } from '../util/errors';
 
-export interface UserError {
+interface UserError {
   message: string;
   /** What helps: try again, sign in again, change what was typed, or nothing the user can do now. */
   kind: 'retry' | 'login' | 'fix-input' | 'none';

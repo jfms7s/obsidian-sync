@@ -105,7 +105,7 @@ function segment(glob: string): string {
  * - a pattern containing '/' is anchored at the vault root, and `**` matches any number of folders;
  * - a trailing '/' matches folders only (so everything inside them).
  */
-export function compileGlob(pattern: string, caseInsensitive = false): RegExp {
+function compileGlob(pattern: string, caseInsensitive = false): RegExp {
   const invalid = validateIgnorePattern(pattern);
   if (invalid !== null) throw new InvalidIgnorePatternError(pattern, invalid);
   let p = pattern.trim().replace(/^\.\//, '');
@@ -121,7 +121,7 @@ export function compileGlob(pattern: string, caseInsensitive = false): RegExp {
   return new RegExp(prefix + body + suffix, caseInsensitive ? 'i' : '');
 }
 
-export interface IgnoreOptions {
+interface IgnoreOptions {
   /** Match regardless of letter case: set it from VaultAdapter.caseInsensitive. */
   caseInsensitive?: boolean;
   defaults?: readonly string[];

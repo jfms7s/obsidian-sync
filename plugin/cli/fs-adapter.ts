@@ -78,7 +78,7 @@ interface Resolved {
   stat: Stats;
 }
 
-export interface FsAdapterOptions {
+interface FsAdapterOptions {
   /** Move deleted files into <vault>/.trash (default true); false deletes them for good. */
   trash?: boolean;
   /**
@@ -95,7 +95,7 @@ export interface FsAdapterOptions {
  * Whether the disk under dir is case-insensitive: a probe file is written
  * there and looked for in another case. Node offers no way to ask.
  */
-export async function probeCaseInsensitive(dir: string): Promise<boolean> {
+async function probeCaseInsensitive(dir: string): Promise<boolean> {
   const name = tempName();
   const probe = join(dir, name);
   await writeFile(probe, '', { flag: 'wx' });

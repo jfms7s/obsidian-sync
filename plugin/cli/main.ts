@@ -19,7 +19,7 @@ import { PersistentState, SNAPSHOT_FILE, StateFileError } from './state';
 import { readStatus, STATUS_FILE } from './status';
 
 declare const __OBSYNC_VERSION__: string | undefined;
-export const VERSION = typeof __OBSYNC_VERSION__ === 'string' ? __OBSYNC_VERSION__ : 'dev';
+const VERSION = typeof __OBSYNC_VERSION__ === 'string' ? __OBSYNC_VERSION__ : 'dev';
 
 export const USAGE = `obsync-cli ${VERSION}: sync an Obsidian vault folder with an obsync server, without Obsidian.
 

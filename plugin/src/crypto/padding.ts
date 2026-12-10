@@ -2,7 +2,7 @@
 // ciphertext reveals only a size bucket, not the exact path or name length.
 import { CryptoError } from './primitives';
 
-export const MIN_PADDED = 128;
+const MIN_PADDED = 128;
 
 /** The padded size for a message of n bytes: max(128, the next power of two ≥ 4 + n). */
 export function paddedSize(n: number): number {

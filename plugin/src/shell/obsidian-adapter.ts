@@ -57,7 +57,7 @@ interface Resolved {
  * probe into a folder the plugin owns (plugin data folder) and looking for
  * it under another case. Obsidian offers no way to ask.
  */
-export async function probeCaseInsensitive(vault: Vault, probeDir: string): Promise<boolean> {
+async function probeCaseInsensitive(vault: Vault, probeDir: string): Promise<boolean> {
   const a = vault.adapter;
   if (!(await a.exists(probeDir))) await a.mkdir(probeDir);
   const probe = `${probeDir}/${PROBE_NAME}${TEMP_SUFFIX}`;

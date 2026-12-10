@@ -22,9 +22,9 @@ export interface WebSocketLike {
 
 export type WebSocketFactory = (url: string) => WebSocketLike;
 
-export const PING_INTERVAL_MS = 30_000;
+const PING_INTERVAL_MS = 30_000;
 /** A socket that answers nothing for this long after a Ping is treated as dead. */
-export const PONG_TIMEOUT_MS = 15_000;
+const PONG_TIMEOUT_MS = 15_000;
 
 export interface HubHandlers {
   onNotify(vaultId: string, seq: number): void;
@@ -40,7 +40,7 @@ export interface HubHandlers {
   onVaultNotFound(): void;
 }
 
-export interface HubOptions {
+interface HubOptions {
   url: string;
   token: string;
   vaultIds: string[];

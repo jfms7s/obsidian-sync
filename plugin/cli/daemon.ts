@@ -19,7 +19,7 @@ export const VAULT_DIR_SETTING = 'cli.vaultDir';
 const ONCE_MAX_CYCLES = 10;
 const SAVE_DEBOUNCE_MS = 2000;
 /** How often the daemon looks at Obsidian's heartbeat. */
-export const HEARTBEAT_CHECK_MS = 10_000;
+const HEARTBEAT_CHECK_MS = 10_000;
 
 
 const SAVE_INTERVAL_MS = 60_000;
@@ -27,7 +27,7 @@ const SAVE_INTERVAL_MS = 60_000;
 /** Notices after which the engine has stopped for good and a person must act. */
 const HALTS = new Set(['DEVICE_REVOKED', 'UNAUTHORIZED', 'VAULT_LOST']);
 
-export interface SyncOptions {
+interface SyncOptions {
   ps: PersistentState;
   vaultDir: string;
   once: boolean;
@@ -126,7 +126,7 @@ async function checkSetup(ps: PersistentState): Promise<void> {
  * or null when there is none or it is stale. An unreadable or damaged file
  * counts as none: the CLI must not stay paused for good over it.
  */
-export async function obsidianHeartbeat(vaultDir: string, configDir: string, now = Date.now()): Promise<Heartbeat | null> {
+async function obsidianHeartbeat(vaultDir: string, configDir: string, now = Date.now()): Promise<Heartbeat | null> {
   // The plugin keeps it in its own folder, which is usually plugins/obsync but is whatever the
   // plugin was installed as: every plugin folder is looked at, and only a heartbeat counts.
   const plugins = join(vaultDir, configDir, 'plugins');

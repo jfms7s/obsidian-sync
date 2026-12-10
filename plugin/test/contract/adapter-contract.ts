@@ -17,7 +17,7 @@ export interface ContractFixture {
   settle(): Promise<void>;
 }
 
-export interface ContractOptions {
+interface ContractOptions {
   /** The adapter reports caseInsensitive = true. */
   caseInsensitive: boolean;
   /** Names are stored in NFD on this disk (written with `outside`), while the engine asks for NFC. */

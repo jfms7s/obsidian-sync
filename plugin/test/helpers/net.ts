@@ -3,7 +3,7 @@ import type { FetchLike } from '../../src/api/client';
 import { fetchTransport } from './setup-transport';
 import type { WebSocketFactory, WebSocketLike } from '../../src/api/hub';
 
-export interface RequestLog {
+interface RequestLog {
   method: string;
   path: string;
 }

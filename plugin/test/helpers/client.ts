@@ -20,7 +20,7 @@ export interface SimClient extends Device {
   setSettingsSync(policy: SettingsSyncPolicy): Promise<void>;
 }
 
-export interface ClientOptions extends DeviceOptions {
+interface ClientOptions extends DeviceOptions {
   /** Default false: the test drives cycles with engine.runCycle(). */
   autoRun?: boolean;
   /** Default false: no hub WebSocket. */

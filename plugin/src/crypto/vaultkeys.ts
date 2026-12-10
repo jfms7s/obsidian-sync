@@ -30,7 +30,7 @@ export async function deriveEpochKeys(vaultId: string, epoch: number, epochKey: 
 }
 
 const SEALED_CORE_LEN = 32 + NONCE_LEN + KEY_LEN + 16; // 92
-export const SIGNATURE_LEN = 64;
+const SIGNATURE_LEN = 64;
 export const SEALED_KEY_LEN = SEALED_CORE_LEN + SIGNATURE_LEN; // 156
 
 /**

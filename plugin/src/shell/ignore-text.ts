@@ -1,7 +1,7 @@
 // The ignore rules as the user edits them: one glob per line.
 import { parseIgnoreFile } from '../vault/ignore';
 
-export interface IgnoreTextResult {
+interface IgnoreTextResult {
   globs: string[];
   /** Problems, with the 1-based line of the text itself (blank and comment lines count). */
   errors: Array<{ line: number; text: string; message: string }>;
