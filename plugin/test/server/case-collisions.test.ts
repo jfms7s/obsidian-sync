@@ -4,7 +4,7 @@ import { keyringFromStored } from '../../src/services/vaults';
 import { equalBytes, toHex } from '../../src/util/bytes';
 import { ManualClock } from '../../src/util/clock';
 import { CONFLICT_COPY_PATTERN } from '../../src/util/path';
-import { makeClient, makePair, settle, type SimClient } from '../helpers/client';
+import { collideReadmeCases, makeClient, makePair, renameTodoCase, settle, type SimClient } from '../helpers/client';
 import { files, nameKeepingCollision, newUser, text } from '../helpers/fixture';
 import { useTestServer, type TestServer } from '../helpers/server';
 
@@ -17,10 +17,7 @@ const copies = (c: SimClient) => Object.keys(files(c.adapter)).filter((p) => CON
 describe('names that differ only in letter case', () => {
   it('tells the user where the colliding file was saved', async () => {
     const [a, b] = await makePair(srv, { caseInsensitiveB: true });
-    await b.adapter.write('readme.md', text('lower\n'));
-    await a.adapter.write('README.md', text('upper\n'));
-    await b.engine.runCycle();
-    await settle([a, b]);
+    await collideReadmeCases(a, b);
     const notice = b.events.find((e) => e.type === 'notice' && e.code === 'CASE_COLLISION');
     expect(notice).toMatchObject({ persistent: false });
     const conflictPath = (notice as { conflictPath?: string }).conflictPath;
@@ -76,10 +73,7 @@ describe('names that differ only in letter case', () => {
 
   it('renames in place, without a copy, only while the file is unchanged here', async () => {
     const [a, b] = await bothInsensitive();
-    await a.adapter.write('todo.md', text('- milk\n'));
-    await settle([a, b]);
-    await a.adapter.rename('todo.md', 'TODO.md');
-    await settle([a, b]);
+    await renameTodoCase(a, b);
     expect(files(b.adapter)).toEqual({ 'TODO.md': '- milk\n' });
     expect(b.events.some((e) => e.type === 'notice' && e.code === 'CASE_COLLISION')).toBe(false);
   });

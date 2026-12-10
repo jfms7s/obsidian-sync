@@ -3,7 +3,7 @@
 // older between two client actions.
 import { describe, expect, it } from 'vitest';
 import { fileHistory, listTrash, readVersion, restore } from '../../src/services/history';
-import { makeDuo, settle, writeTwoVersions } from '../helpers/client';
+import { expectFilesOn, makeDuo, settle, writeTwoVersions } from '../helpers/client';
 import { files, text } from '../helpers/fixture';
 import { useTestServer, type TestServer } from '../helpers/server';
 
@@ -29,8 +29,7 @@ describe('server maintenance', () => {
     await expect(readVersion(a.api, ring, before[1]!)).rejects.toThrow(/missing part of this version/);
     await expect(restore(a.api, ring, a.adapter, a.state, before[1]!)).rejects.toThrow(/missing part of this version/);
     await settle([a, b]);
-    expect(files(a.adapter)).toEqual({ 'n.md': 'v2\n' });
-    expect(files(b.adapter)).toEqual({ 'n.md': 'v2\n' });
+    expectFilesOn([a, b], { 'n.md': 'v2\n' });
   });
 
   it('purges the trash: the deleted file is no longer listed and a stale entry cannot be restored', async () => {
@@ -48,8 +47,7 @@ describe('server maintenance', () => {
     expect(await listTrash(a.api, ring)).toEqual([]);
     await expect(restore(a.api, ring, a.adapter, a.state, trash[0]!)).rejects.toThrow(/no restorable version is left/);
     await settle([a, b]);
-    expect(files(a.adapter)).toEqual({ 'kept.md': 'stay\n' });
-    expect(files(b.adapter)).toEqual({ 'kept.md': 'stay\n' });
+    expectFilesOn([a, b], { 'kept.md': 'stay\n' });
   });
 
   it('collects the chunk of a commit that never reached the server, and the device uploads it again', async () => {

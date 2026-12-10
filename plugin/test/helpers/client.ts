@@ -1,10 +1,11 @@
 // Simulated devices running the real engine (no UI): a fixture Device plus
 // a SyncEngine over the same state, adapter and network.
+import { expect } from 'vitest';
 import { keyringFromStored } from '../../src/services/vaults';
 import { SyncEngine } from '../../src/sync/engine';
 import type { RestartBase } from '../../src/sync/settings-files';
 import { SETTINGS_SYNC_OFF, type SettingsSyncPolicy } from '../../src/vault/config-policy';
-import { newDevice, newUser, text, type Device, type DeviceOptions, type User } from './fixture';
+import { files, newDevice, newUser, text, type Device, type DeviceOptions, type User } from './fixture';
 import type { TestServer } from './server';
 
 export interface SimClient extends Device {
@@ -110,6 +111,27 @@ export async function writeTwoVersions(a: SimClient, group: SimClient[]): Promis
   await settle(group);
   await a.adapter.write('n.md', text('v2\n'));
   await settle(group);
+}
+
+/** Expects the same files on every device. */
+export function expectFilesOn(devices: SimClient[], expected: Record<string, string>): void {
+  for (const d of devices) expect(files(d.adapter)).toEqual(expected);
+}
+
+/** b (the phone) writes readme.md and a (the laptop) README.md; b syncs first, then both settle. */
+export async function collideReadmeCases(a: SimClient, b: SimClient): Promise<void> {
+  await b.adapter.write('readme.md', text('lower\n'));
+  await a.adapter.write('README.md', text('upper\n'));
+  await b.engine.runCycle();
+  await settle([a, b]);
+}
+
+/** a writes todo.md, both settle, a renames it to TODO.md, both settle. */
+export async function renameTodoCase(a: SimClient, b: SimClient): Promise<void> {
+  await a.adapter.write('todo.md', text('- milk\n'));
+  await settle([a, b]);
+  await a.adapter.rename('todo.md', 'TODO.md');
+  await settle([a, b]);
 }
 
 export async function settle(clients: SimClient[], maxRounds = 20): Promise<void> {

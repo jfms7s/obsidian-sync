@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { ManualClock } from '../../src/util/clock';
 import { CONFLICT_COPY_PATTERN } from '../../src/util/path';
-import { makePair, settle } from '../helpers/client';
+import { collideReadmeCases, expectFilesOn, makePair, renameTodoCase, settle } from '../helpers/client';
 import { files, nameKeepingCollision, text } from '../helpers/fixture';
 import { useTestServer, type TestServer } from '../helpers/server';
 
@@ -103,8 +103,7 @@ describe('sync engine against the real server', () => {
     await b.adapter.write('n.md', text('v2\n'));
     await a.engine.runCycle(); // the tombstone lands first
     await settle([a, b]);
-    expect(files(a.adapter)).toEqual({ 'n.md': 'v2\n' });
-    expect(files(b.adapter)).toEqual({ 'n.md': 'v2\n' });
+    expectFilesOn([a, b], { 'n.md': 'v2\n' });
   });
 
   it('lets a remote edit win over a local delete', async () => {
@@ -115,8 +114,7 @@ describe('sync engine against the real server', () => {
     await a.adapter.remove('n.md');
     await b.engine.runCycle(); // the edit lands first
     await settle([a, b]);
-    expect(files(a.adapter)).toEqual({ 'n.md': 'v2\n' });
-    expect(files(b.adapter)).toEqual({ 'n.md': 'v2\n' });
+    expectFilesOn([a, b], { 'n.md': 'v2\n' });
   });
 
   it('re-creates a deleted path on top of its tombstone', async () => {
@@ -169,10 +167,7 @@ describe('sync engine against the real server', () => {
 
   it('saves a file that differs only in case as a conflict copy on a case-insensitive device', async () => {
     const [a, b] = await pair({ caseInsensitiveB: true });
-    await b.adapter.write('readme.md', text('lower\n'));
-    await a.adapter.write('README.md', text('upper\n'));
-    await b.engine.runCycle();
-    await settle([a, b]);
+    await collideReadmeCases(a, b);
     // The name with the lower file id keeps the path; the other file is saved beside it.
     expect(files(b.adapter)).toEqual(
       (await nameKeepingCollision(b, 'readme.md', 'README.md')) === 'readme.md'
@@ -184,12 +179,8 @@ describe('sync engine against the real server', () => {
 
   it('renames a file to another case on case-insensitive devices without a conflict copy', async () => {
     const [a, b] = await pair({ caseInsensitiveA: true, caseInsensitiveB: true });
-    await a.adapter.write('todo.md', text('- milk\n'));
-    await settle([a, b]);
-    await a.adapter.rename('todo.md', 'TODO.md');
-    await settle([a, b]);
-    expect(files(a.adapter)).toEqual({ 'TODO.md': '- milk\n' });
-    expect(files(b.adapter)).toEqual({ 'TODO.md': '- milk\n' });
+    await renameTodoCase(a, b);
+    expectFilesOn([a, b], { 'TODO.md': '- milk\n' });
     expect(b.events.some((e) => e.type === 'notice' && e.code === 'CASE_COLLISION')).toBe(false);
   });
 
