@@ -2,7 +2,7 @@
 // follows GNU diff3: changes to the same or adjacent lines conflict.
 import { diff3Merge } from 'node-diff3';
 
-export type Eol = '\n' | '\r\n';
+type Eol = '\n' | '\r\n';
 
 export interface MergeResult {
   /** false: overlapping changes; the caller keeps local and writes remote as a conflict copy. */

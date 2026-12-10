@@ -2,7 +2,7 @@
 // journal keeps it (journalctl --user -u obsync-cli).
 import { ApiError, errorCodeName } from '../src/index';
 
-export type Level = 'debug' | 'info' | 'warn' | 'error';
+type Level = 'debug' | 'info' | 'warn' | 'error';
 
 export interface Logger {
   debug(message: string): void;

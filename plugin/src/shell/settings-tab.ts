@@ -57,7 +57,7 @@ type TwoStepView = { kind: 'status' } | { kind: 'enrolling'; secret: string; uri
 
 /** A text area for typed text that is not prose (recovery words, ignore rules): no spell check or autocorrect. */
 /** The storage lines are refreshed after a sync cycle at most this often. */
-export const USAGE_REFRESH_MS = 60_000;
+const USAGE_REFRESH_MS = 60_000;
 
 function plainTextArea(a: TextAreaComponent, rows: number): void {
   a.inputEl.rows = rows;

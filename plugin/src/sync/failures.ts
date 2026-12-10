@@ -22,7 +22,7 @@ import { errorMessage } from '../util/errors';
 import { ServerRollbackError, type SyncContext } from './context';
 import type { NoticeCode } from './events';
 
-export const FAILURE_BACKOFF: BackoffPolicy = { baseMs: 60_000, maxMs: 6 * 3600_000 };
+const FAILURE_BACKOFF: BackoffPolicy = { baseMs: 60_000, maxMs: 6 * 3600_000 };
 
 /** A file-specific problem with a notice code for the UI. */
 export class FileSyncError extends Error {

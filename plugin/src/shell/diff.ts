@@ -7,7 +7,7 @@ export type DiffLine = { kind: 'same' | 'add' | 'del'; text: string };
 export const MAX_DIFF_LINES = 5000;
 
 /** Nor is one whose changed middle has more pairs of equal lines than this: diffComm's work grows with them (blank lines in a long note). */
-export const MAX_DIFF_PAIRS = 500_000;
+const MAX_DIFF_PAIRS = 500_000;
 
 /** Pairs of equal lines, one from each side. */
 function equalPairs(a: string[], b: string[]): number {

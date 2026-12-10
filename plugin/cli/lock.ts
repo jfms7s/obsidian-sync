@@ -5,7 +5,7 @@ import { randomBytes } from 'node:crypto';
 import { link, open, readFile, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 
-export const LOCK_FILE = 'lock';
+const LOCK_FILE = 'lock';
 
 export class StateLockedError extends Error {
   constructor(readonly pid: number) {

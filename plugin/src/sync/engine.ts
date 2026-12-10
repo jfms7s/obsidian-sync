@@ -28,11 +28,11 @@ import { PushMemory, pushRound } from './push';
 import { reconcile } from './reconcile';
 import type { RestartBase } from './settings-files';
 
-export const RECONCILE_INTERVAL_MS = 15 * 60_000;
+const RECONCILE_INTERVAL_MS = 15 * 60_000;
 /** How often the settings files the policy syncs are looked at: Obsidian reports no event for the config folder (spec D5). */
 export const SETTINGS_POLL_MS = 30_000;
 /** Local changes are synced once they pause this long... */
-export const DEBOUNCE_MS = 500;
+const DEBOUNCE_MS = 500;
 /** ...or at the latest this long after the first of them, so steady typing still syncs. */
 export const DEBOUNCE_MAX_WAIT_MS = 5000;
 const MAX_PUSH_ROUNDS_PER_CYCLE = 20;

@@ -66,13 +66,13 @@ export function deletedVersionOf(deleted: boolean, base: string): Pick<FileRecor
 }
 
 /** The version this device's cursor points at, checked on the next pull to notice a rolled-back server. */
-export interface CursorAnchor {
+interface CursorAnchor {
   seq: number;
   versionId: string;
 }
 
 /** A local file the server (or this device's size limit) refused; not pushed again until it changes. */
-export interface Refusal {
+interface Refusal {
   path: string;
   /** Content hash, or "stat:<size>:<mtime>" when the file was refused before being read. */
   fingerprint: string;

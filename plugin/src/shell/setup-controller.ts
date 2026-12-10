@@ -14,14 +14,14 @@ import type { LocalState, Session } from '../state/store';
 import type { ShellController, StartResult } from './controller';
 import { nextStep, type SetupStep } from './steps';
 
-export interface SetupOptions {
+interface SetupOptions {
   state: LocalState;
   fetch: FetchLike;
   shell: ShellController;
 }
 
 /** What setupKeys did: new keys (their recovery words), or none because another device set them up first. */
-export type SetupKeysResult = { recoveryWords: string } | { alreadySetUp: KeysAlreadySetUpError };
+type SetupKeysResult = { recoveryWords: string } | { alreadySetUp: KeysAlreadySetUpError };
 
 /**
  * The storage figures the settings tab shows. vaultBytes is this device's

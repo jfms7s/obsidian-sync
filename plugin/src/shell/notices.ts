@@ -1,7 +1,7 @@
 // What the user is told about engine events (the engine's messages are for logs; these are for people).
 import type { EngineEvent } from '../sync/events';
 
-export interface NoticeView {
+interface NoticeView {
   message: string;
   /** Milliseconds on screen; 0 keeps it until the user closes it. */
   timeoutMs: number;

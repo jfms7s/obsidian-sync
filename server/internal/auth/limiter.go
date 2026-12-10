@@ -83,7 +83,7 @@ const LocalClient = "local"
 type clientAddrKey struct{}
 
 // WithClientAddr returns ctx carrying addr, the caller's client address key
-// (clientip.Resolver.Key: an IPv4 address, or an IPv6 /56), for the login
+// (clientip.Resolver.Keys: an IPv4 address, or an IPv6 /56), for the login
 // limiter. The API sets it for login and for authenticated requests.
 func WithClientAddr(ctx context.Context, addr string) context.Context {
 	return context.WithValue(ctx, clientAddrKey{}, addr)

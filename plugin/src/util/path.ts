@@ -79,7 +79,7 @@ function pad2(n: number): string {
 }
 
 /** "YYYY-MM-DD HHmm" in local time, or in UTC with utc = true (a name every device must derive alike). */
-export function conflictStamp(ms: number, utc = false): string {
+function conflictStamp(ms: number, utc = false): string {
   const d = new Date(ms);
   if (utc) return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())} ${pad2(d.getUTCHours())}${pad2(d.getUTCMinutes())}`;
   return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}${pad2(d.getMinutes())}`;

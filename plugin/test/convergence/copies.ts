@@ -11,10 +11,10 @@
 // until its next sync only the server holds the copy, and the copy another
 // device then pulls is the same file, not a new one.
 
-export type CopyKind = 'conflict' | 'collision';
+type CopyKind = 'conflict' | 'collision';
 
 /** A copy an event named: the copy's path, the device that reported it and the step it was seen at. */
-export interface ReportedCopy {
+interface ReportedCopy {
   path: string;
   device: string;
   step: number;

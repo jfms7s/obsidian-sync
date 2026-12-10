@@ -20,21 +20,15 @@ func New(trusted []netip.Prefix) *Resolver {
 	return &Resolver{trusted: trusted}
 }
 
-// Key returns the rate-limit key for r's client: an IPv4 address in full, an
-// IPv6 address as its /56. One subscriber usually holds at least a /56 (often
-// more), so keying by /64 would let a single actor mint 256 keys per /56 and
-// fill the limiter's key table. If the
-// peer address does not parse, it is used verbatim. untrustedXFF reports that
-// r carried X-Forwarded-For that was ignored because the peer is not trusted,
-// a hint that trusted_proxies may be misconfigured.
-func (res *Resolver) Key(r *http.Request) (key string, untrustedXFF bool) {
-	key, _, untrustedXFF = res.Keys(r)
-	return key, untrustedXFF
-}
-
-// Keys is Key that also returns an aggregate key: for an IPv6 client its /48,
+// Keys returns the rate-limit keys for r's client. key is an IPv4 address in
+// full, an IPv6 address as its /56. One subscriber usually holds at least a
+// /56 (often more), so keying by /64 would let a single actor mint 256 keys
+// per /56 and fill the limiter's key table. If the peer address does not
+// parse, it is used verbatim. aggregate is, for an IPv6 client, its /48,
 // which holds 256 /56s, so that one actor holding many /56s can be limited
-// as a whole; for any other address "", meaning none.
+// as a whole; for any other address "", meaning none. untrustedXFF reports
+// that r carried X-Forwarded-For that was ignored because the peer is not
+// trusted, a hint that trusted_proxies may be misconfigured.
 func (res *Resolver) Keys(r *http.Request) (key, aggregate string, untrustedXFF bool) {
 	addr, ok := res.Addr(r)
 	if !ok {

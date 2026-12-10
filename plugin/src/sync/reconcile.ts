@@ -14,7 +14,7 @@ import { forgetHeldPresent, heldDeletions } from './deletion-hold';
 import { isCycleError } from './failures';
 import { pull, remoteHeads, serverLostHistory } from './pull';
 
-export interface ReconcileResult {
+interface ReconcileResult {
   fetched: number;
   markedDirty: number;
   /** The vault seq its pull saw. */
@@ -24,7 +24,7 @@ export interface ReconcileResult {
 }
 
 /** How many local files reconcile looks up (file id and stat) at a time. */
-export const RECONCILE_CONCURRENCY = 8;
+const RECONCILE_CONCURRENCY = 8;
 
 /** One local file as step 2 of reconcile found it; st is only looked up for a file synced here. */
 interface LocalLook {

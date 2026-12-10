@@ -44,7 +44,7 @@ export interface ShellOptions {
 
 export type StartResult = { ok: true } | { ok: false; reason: Extract<SyncSessionResult, { ok: false }>['reason'] | 'stopped' };
 
-export interface StartOptions {
+interface StartOptions {
   /**
    * The user asked to start (the settings tab's buttons): this also lifts
    * a stopForGood. Other starts (the plugin's start at load, a restart for

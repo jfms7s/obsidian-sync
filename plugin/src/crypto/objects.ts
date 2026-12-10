@@ -126,7 +126,7 @@ function isNormalizedPath(p: string): boolean {
   }
 }
 
-export const MAX_VAULT_NAME_BYTES = 200;
+const MAX_VAULT_NAME_BYTES = 200;
 
 /**
  * enc_name = core ‖ Ed25519(creator, "obsync/v1/vault-name-sig" ‖ vault_id ‖ u32be(e) ‖ core)

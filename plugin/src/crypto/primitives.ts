@@ -3,7 +3,7 @@ import { bs, concat } from '../util/bytes';
 
 export const KEY_LEN = 32;
 export const NONCE_LEN = 12;
-export const TAG_LEN = 16;
+const TAG_LEN = 16;
 
 /** Decryption or verification failed: wrong key, tampered data or wrong binding. */
 export class CryptoError extends Error {

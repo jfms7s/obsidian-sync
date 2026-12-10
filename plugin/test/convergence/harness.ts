@@ -86,19 +86,19 @@ import type { TestServer } from '../helpers/server';
 import { fetchTransport } from '../helpers/setup-transport';
 
 export type Fleet = 'mixed' | 'sensitive' | 'insensitive';
-export const FLEETS: readonly Fleet[] = ['mixed', 'sensitive', 'insensitive'];
+const FLEETS: readonly Fleet[] = ['mixed', 'sensitive', 'insensitive'];
 
 /** The fleet a seed uses unless told otherwise, so every default run covers all three. */
-export function fleetFor(seed: number): Fleet {
+function fleetFor(seed: number): Fleet {
   return FLEETS[seed % FLEETS.length]!;
 }
 
 /** Whether dev1 keeps whole-second mtimes: a third of the seeds, in every fleet (seeds 3-5, 12-14, …). */
-export function coarseMtimeFor(seed: number): boolean {
+function coarseMtimeFor(seed: number): boolean {
   return Math.floor(seed / FLEETS.length) % 3 === 1;
 }
 
-export interface SeedOptions {
+interface SeedOptions {
   seed: number;
   clients?: number;
   steps?: number;
@@ -136,13 +136,13 @@ const latin1 = new TextDecoder('latin1');
 const flipCase = (ch: string) => (ch === ch.toUpperCase() ? ch.toLowerCase() : ch.toUpperCase());
 
 /** The same name with the first letter of the file name in the other case ('a.md' ↔ 'A.md', 'Notes' ↔ 'notes'). */
-export function caseVariant(path: string): string {
+function caseVariant(path: string): string {
   const slash = path.lastIndexOf('/') + 1;
   return path.slice(0, slash) + flipCase(path.charAt(slash)) + path.slice(slash + 1);
 }
 
 /** The same path with the first letter of its top folder in the other case ('Notes/d.md' ↔ 'notes/d.md'); a path with no folder is returned unchanged. */
-export function folderCaseVariant(path: string): string {
+function folderCaseVariant(path: string): string {
   return path.includes('/') ? flipCase(path.charAt(0)) + path.slice(1) : path;
 }
 
@@ -154,7 +154,7 @@ export function folderCaseVariant(path: string): string {
  * any run of that size reaches by chance (a run of 20 seeds checks the common
  * kinds, a release run of 1,000 all of them).
  */
-export const MIN_EFFECTS_PER_100_SEEDS: Readonly<Record<string, number>> = {
+const MIN_EFFECTS_PER_100_SEEDS: Readonly<Record<string, number>> = {
   'backup': 11.5,
   'case-rename': 21.2,
   'crash-after-commit': 5.9,
@@ -231,7 +231,7 @@ export const SERVER_RETENTION: Readonly<Record<string, string>> = {
 const HOUR = 60 * 60_000;
 
 /** Whether a maintenance pass's output reports anything pruned, purged or deleted. */
-export function maintenanceChanged(output: string): boolean {
+function maintenanceChanged(output: string): boolean {
   return /\b[1-9]\d* (?:versions? pruned|files? purged|chunks? deleted)/.test(output);
 }
 

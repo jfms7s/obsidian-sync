@@ -15,7 +15,7 @@ export interface EngineLock {
   acquire(): Promise<() => void>;
 }
 
-export interface LockDeps {
+interface LockDeps {
   /** undefined: navigator.locks where it exists; null: use the in-memory queue. */
   locks?: LockManagerLike | null;
   /** The in-memory queue's state; by default one shared by every plugin instance in this window. */

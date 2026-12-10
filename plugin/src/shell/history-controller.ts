@@ -11,7 +11,7 @@ import type { VaultAdapter } from '../vault/adapter';
 import { diffLines, type DiffLine } from './diff';
 import { describeError } from './errors';
 
-export interface HistoryDeps {
+interface HistoryDeps {
   api: ApiClient;
   ring: VaultKeyring;
   adapter: VaultAdapter;
@@ -81,7 +81,7 @@ function stopsTheRest(err: unknown): boolean {
 }
 
 /** A version against the file now: lines, null when too long to diff, or binary content. */
-export type Comparison = { kind: 'text'; lines: DiffLine[] | null } | { kind: 'binary' };
+type Comparison = { kind: 'text'; lines: DiffLine[] | null } | { kind: 'binary' };
 
 export class HistoryController {
   constructor(private readonly deps: HistoryDeps) {}

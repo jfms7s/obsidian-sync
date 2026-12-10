@@ -12,7 +12,7 @@ export class NoTerminalError extends Error {
 }
 
 /** The first line of what can be read from fd (up to its end), without the line break. */
-export function readSecretFd(fd: number): string {
+function readSecretFd(fd: number): string {
   const text = readFileSync(fd, 'utf8');
   const line = text.split(/\r?\n/)[0] ?? '';
   if (line === '') throw new Error(`file descriptor ${fd} gave an empty line`);
@@ -20,7 +20,7 @@ export function readSecretFd(fd: number): string {
 }
 
 /** Asks on the terminal with echo off. Ctrl-C exits (130), Ctrl-D cancels. */
-export function promptHidden(question: string, what: string, flag: string): Promise<string> {
+function promptHidden(question: string, what: string, flag: string): Promise<string> {
   const stdin = process.stdin;
   if (!stdin.isTTY || !process.stderr.isTTY) return Promise.reject(new NoTerminalError(what, flag));
   process.stderr.write(question);

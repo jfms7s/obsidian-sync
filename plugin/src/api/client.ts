@@ -24,8 +24,8 @@ import type {
   SealedVaultKey, TotpSetup, TotpStatus, VaultInfo,
 } from './types';
 
-export const PROTO = 'application/x-protobuf';
-export const OCTETS = 'application/octet-stream';
+const PROTO = 'application/x-protobuf';
+const OCTETS = 'application/octet-stream';
 
 /**
  * The HTTP transport. The Obsidian plugin supplies one over requestUrl (no
@@ -65,7 +65,7 @@ export function setDefaultTransport(transport: FetchLike | null): void {
   defaultTransport = transport;
 }
 
-export interface ApiClientOptions {
+interface ApiClientOptions {
   baseUrl: string; // normalized by normalizeServerUrl
   token?: string;
   fetch?: FetchLike;

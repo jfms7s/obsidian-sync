@@ -18,7 +18,7 @@ import type { SyncContext } from './context';
 import { isCycleError } from './failures';
 import { isSyncedHere } from './local';
 
-export interface Stamp {
+interface Stamp {
   device: string;
   mtimeMs: number;
 }

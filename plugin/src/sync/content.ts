@@ -13,7 +13,7 @@ import { mapConcurrently } from '../util/pool';
 import { FileSyncError } from './failures';
 
 /** Merged as text (spec §5.5); everything else is binary and conflicts as a whole. */
-export const TEXT_EXTENSIONS: ReadonlySet<string> = new Set([
+const TEXT_EXTENSIONS: ReadonlySet<string> = new Set([
   'md', 'markdown', 'txt', 'canvas', 'base', 'json', 'css', 'js', 'mjs', 'ts', 'html', 'htm', 'xml', 'svg',
   'csv', 'tsv', 'yaml', 'yml', 'toml', 'ini', 'tex', 'bib', 'org', 'rst', 'adoc', 'log',
 ]);
@@ -33,7 +33,7 @@ export function splitChunks(data: Uint8Array): Uint8Array[] {
   return out;
 }
 
-export interface PreparedContent {
+interface PreparedContent {
   chunks: Uint8Array[];
   chunkIds: Uint8Array[];
   contentHash: Uint8Array;

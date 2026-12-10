@@ -55,8 +55,8 @@ export class WrongRecoveryWordsError extends CryptoError {
   }
 }
 
-export const PASS_SALT_LEN = 16;
-export const RECOVERY_KEY_LEN = 32;
+const PASS_SALT_LEN = 16;
+const RECOVERY_KEY_LEN = 32;
 
 export interface UserKeys {
   encPriv: Uint8Array; // X25519 private key
@@ -144,7 +144,7 @@ export function wordsToRecoveryKey(words: string): Uint8Array {
 }
 
 /** Where a wrapping's AAD comes from: the passphrase wrapping also binds its salt and Argon2 parameters. */
-export type WrapBinding =
+type WrapBinding =
   | { kind: 'pass'; salt: Uint8Array; params: Argon2Params }
   | { kind: 'recovery' };
 
@@ -163,7 +163,7 @@ export function wrapPrivateKeys(kek: Uint8Array, nonce: Uint8Array, binding: Wra
   return aesGcmSeal(kek, nonce, plaintext, wrapAad(binding, userId, keys.encPub, keys.signPub));
 }
 
-export async function unwrapPrivateKeys(
+async function unwrapPrivateKeys(
   kek: Uint8Array, wrapped: Uint8Array, binding: WrapBinding, userId: string, encPub: Uint8Array, signPub: Uint8Array,
 ): Promise<UserKeys> {
   const pt = await aesGcmOpen(kek, wrapped, wrapAad(binding, userId, encPub, signPub));
@@ -175,7 +175,7 @@ export async function unwrapPrivateKeys(
   return keys;
 }
 
-export interface NewKeyBundle {
+interface NewKeyBundle {
   bundle: KeyBundleFields;
   keys: UserKeys;
   recoveryKey: Uint8Array;
