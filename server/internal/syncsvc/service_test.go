@@ -158,8 +158,22 @@ func TestPutChunkNeverReusesABlobKey(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	requireReuploadLeavesBlobAlone(t, f, key, p, old)
+
+	f.put(t, storetest.ChunkID(2), "hello")
+	other, _, err := f.st.ChunkBlob(ctx, f.vault.ID, storetest.ChunkID(2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if other == key || !syncsvc.IsBlobKey(other) {
+		t.Fatalf("second chunk's key %q (first %q)", other, key)
+	}
+}
+
+func requireReuploadLeavesBlobAlone(t *testing.T, f *fixture, key, path string, old time.Time) {
+	t.Helper()
 	f.put(t, storetest.ChunkID(1), "hello")
-	info, err := os.Stat(p)
+	info, err := os.Stat(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -171,15 +185,6 @@ func TestPutChunkNeverReusesABlobKey(t *testing.T) {
 	}
 	if n := f.blobCount(t); n != 1 {
 		t.Fatalf("%d blobs on disk, want 1", n)
-	}
-
-	f.put(t, storetest.ChunkID(2), "hello")
-	other, _, err := f.st.ChunkBlob(ctx, f.vault.ID, storetest.ChunkID(2))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if other == key || !syncsvc.IsBlobKey(other) {
-		t.Fatalf("second chunk's key %q (first %q)", other, key)
 	}
 }
 
@@ -451,25 +456,46 @@ func TestCommitFieldBounds(t *testing.T) {
 	}
 }
 
-func TestChangesPaging(t *testing.T) {
-	f := newFixture(t)
-	for b := byte(1); b <= 3; b++ {
+// commitFiles commits files 1..n, one commit each.
+func (f *fixture) commitFiles(t *testing.T, n byte) {
+	t.Helper()
+	for b := byte(1); b <= n; b++ {
 		if _, _, err := f.svc.Commit(ctx, f.user.ID, "d", f.vault.ID, []store.Version{version(b, nil)}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	page, err := f.svc.Changes(ctx, f.user.ID, f.vault.ID, 0, 2)
-	if err != nil || len(page.Versions) != 2 || !page.More || page.VaultSeq != 3 {
-		t.Fatalf("page 1 = %+v, err %v", page, err)
+}
+
+// requireChangesPage fetches a page of changes and checks its size, more flag
+// and, when wantSeq is not 0, the vault seq.
+func requireChangesPage(t *testing.T, f *fixture, name string, since int64, limit, wantLen int, wantMore bool, wantSeq int64) {
+	t.Helper()
+	page, err := f.svc.Changes(ctx, f.user.ID, f.vault.ID, since, limit)
+	if err != nil || len(page.Versions) != wantLen || page.More != wantMore {
+		t.Fatalf("%s = %+v, err %v", name, page, err)
 	}
-	page, _ = f.svc.Changes(ctx, f.user.ID, f.vault.ID, 2, 2)
-	if len(page.Versions) != 1 || page.More {
-		t.Fatalf("page 2 = %+v", page)
+	if wantSeq != 0 && page.VaultSeq != wantSeq {
+		t.Fatalf("%s = %+v, want vault seq %d", name, page, wantSeq)
 	}
-	page, _ = f.svc.Changes(ctx, f.user.ID, f.vault.ID, 3, 2)
-	if len(page.Versions) != 0 || page.More || page.VaultSeq != 3 {
-		t.Fatalf("caught-up page = %+v", page)
+}
+
+// requireHeadsPage fetches a page of heads after the given file id and checks
+// its size and more flag; it returns the page for paging on.
+func requireHeadsPage(t *testing.T, f *fixture, name string, after []byte, wantLen int, wantMore bool) syncsvc.HeadsPage {
+	t.Helper()
+	heads, err := f.svc.Heads(ctx, f.user.ID, f.vault.ID, after, 2)
+	if err != nil || len(heads.Heads) != wantLen || heads.More != wantMore {
+		t.Fatalf("%s = %+v, err %v", name, heads, err)
 	}
+	return heads
+}
+
+func TestChangesPaging(t *testing.T) {
+	f := newFixture(t)
+	f.commitFiles(t, 3)
+	requireChangesPage(t, f, "page 1", 0, 2, 2, true, 3)
+	requireChangesPage(t, f, "page 2", 2, 2, 1, false, 0)
+	requireChangesPage(t, f, "caught-up page", 3, 2, 0, false, 3)
 	if _, err := f.svc.Changes(ctx, f.user.ID, f.vault.ID, -1, 0); apperr.CodeOf(err) != apperr.Invalid {
 		t.Fatalf("negative since err = %v", err)
 	}
@@ -479,30 +505,11 @@ func TestChangesPaging(t *testing.T) {
 // empty with more=false, for both Changes and Heads.
 func TestPagingAtExactPageBoundary(t *testing.T) {
 	f := newFixture(t)
-	for b := byte(1); b <= 4; b++ {
-		if _, _, err := f.svc.Commit(ctx, f.user.ID, "d", f.vault.ID, []store.Version{version(b, nil)}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	page, err := f.svc.Changes(ctx, f.user.ID, f.vault.ID, 2, 2)
-	if err != nil || len(page.Versions) != 2 || !page.More {
-		t.Fatalf("full last changes page = %+v, err %v", page, err)
-	}
-	page, err = f.svc.Changes(ctx, f.user.ID, f.vault.ID, 4, 2)
-	if err != nil || len(page.Versions) != 0 || page.More || page.VaultSeq != 4 {
-		t.Fatalf("changes page after boundary = %+v, err %v", page, err)
-	}
+	f.commitFiles(t, 4)
+	requireChangesPage(t, f, "full last changes page", 2, 2, 2, true, 0)
+	requireChangesPage(t, f, "changes page after boundary", 4, 2, 0, false, 4)
 
-	heads, err := f.svc.Heads(ctx, f.user.ID, f.vault.ID, nil, 2)
-	if err != nil || len(heads.Heads) != 2 || !heads.More {
-		t.Fatalf("heads page 1 = %+v, err %v", heads, err)
-	}
-	heads, err = f.svc.Heads(ctx, f.user.ID, f.vault.ID, heads.Heads[1].FileID, 2)
-	if err != nil || len(heads.Heads) != 2 || !heads.More {
-		t.Fatalf("full last heads page = %+v, err %v", heads, err)
-	}
-	heads, err = f.svc.Heads(ctx, f.user.ID, f.vault.ID, heads.Heads[1].FileID, 2)
-	if err != nil || len(heads.Heads) != 0 || heads.More {
-		t.Fatalf("heads page after boundary = %+v, err %v", heads, err)
-	}
+	heads := requireHeadsPage(t, f, "heads page 1", nil, 2, true)
+	heads = requireHeadsPage(t, f, "full last heads page", heads.Heads[1].FileID, 2, true)
+	requireHeadsPage(t, f, "heads page after boundary", heads.Heads[1].FileID, 0, false)
 }

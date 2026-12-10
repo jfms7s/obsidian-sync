@@ -105,14 +105,8 @@ func (s *Service) ChunksExist(ctx context.Context, userID, vaultID string, chunk
 // PutChunk stores one encrypted chunk of exactly size bytes read from body.
 // Uploading a chunk the vault already has is a no-op.
 func (s *Service) PutChunk(ctx context.Context, userID, vaultID string, chunkID []byte, body io.Reader, size int64) error {
-	if len(chunkID) != chunkIDLen {
-		return apperr.New(apperr.Invalid, "chunk id must be %d bytes", chunkIDLen)
-	}
-	if size <= 0 {
-		return apperr.New(apperr.Invalid, "chunk body must not be empty")
-	}
-	if size > MaxChunkCipherBytes {
-		return apperr.New(apperr.TooLarge, "chunk exceeds %d bytes", MaxChunkCipherBytes)
+	if err := validateChunkUpload(chunkID, size); err != nil {
+		return err
 	}
 	v, err := s.vault(ctx, userID, vaultID, vaultsvc.ActionWrite)
 	if err != nil {
@@ -125,22 +119,62 @@ func (s *Service) PutChunk(ctx context.Context, userID, vaultID string, chunkID 
 	if exists[0] {
 		return nil
 	}
-	owner, err := s.st.UserByID(ctx, v.OwnerID)
+	if err := s.checkQuota(ctx, v.OwnerID, size); err != nil {
+		return err
+	}
+
+	key := blobKey(vaultID)
+	if err := s.putBlob(ctx, key, body, size); err != nil {
+		return err
+	}
+	inserted, err := s.st.InsertChunk(ctx, store.Chunk{VaultID: vaultID, ChunkID: chunkID, BlobKey: key, Size: size})
+	if err != nil {
+		s.deleteBlob(ctx, key)
+		return s.insertChunkError(err)
+	}
+	if !inserted {
+		s.deleteBlob(ctx, key) // a concurrent upload of the same chunk won
+		return nil
+	}
+	s.metrics.ChunkStored(size)
+	return nil
+}
+
+func validateChunkUpload(chunkID []byte, size int64) error {
+	if len(chunkID) != chunkIDLen {
+		return apperr.New(apperr.Invalid, "chunk id must be %d bytes", chunkIDLen)
+	}
+	if size <= 0 {
+		return apperr.New(apperr.Invalid, "chunk body must not be empty")
+	}
+	if size > MaxChunkCipherBytes {
+		return apperr.New(apperr.TooLarge, "chunk exceeds %d bytes", MaxChunkCipherBytes)
+	}
+	return nil
+}
+
+// checkQuota refuses an upload that would take the vault owner over quota. It
+// is a fast path only: InsertChunk makes the authoritative check, since
+// concurrent uploads can all pass this one.
+func (s *Service) checkQuota(ctx context.Context, ownerID string, size int64) error {
+	owner, err := s.st.UserByID(ctx, ownerID)
 	if err != nil {
 		return fmt.Errorf("load vault owner: %w", err)
 	}
-	used, err := s.st.UsageBytes(ctx, v.OwnerID)
+	used, err := s.st.UsageBytes(ctx, ownerID)
 	if err != nil {
 		return err
 	}
 	if used+size > owner.QuotaBytes {
-		// A fast path only: InsertChunk makes the authoritative check, since
-		// concurrent uploads can all pass this one.
 		s.metrics.QuotaRefused()
 		return errQuotaExceeded
 	}
+	return nil
+}
 
-	key := blobKey(vaultID)
+// putBlob writes exactly size bytes of body under key, removing the blob again
+// when the write fails or the body is not the declared size.
+func (s *Service) putBlob(ctx context.Context, key string, body io.Reader, size int64) error {
 	counted := &bodyReader{r: io.LimitReader(body, size+1)}
 	if err := s.blobs.Put(ctx, key, counted); err != nil {
 		s.deleteBlob(ctx, key) // Put can fail after publishing (e.g. the dir fsync)
@@ -154,24 +188,19 @@ func (s *Service) PutChunk(ctx context.Context, userID, vaultID string, chunkID 
 		s.deleteBlob(ctx, key)
 		return apperr.New(apperr.Invalid, "chunk body was not the declared %d bytes", size)
 	}
-	inserted, err := s.st.InsertChunk(ctx, store.Chunk{VaultID: vaultID, ChunkID: chunkID, BlobKey: key, Size: size})
-	if err != nil {
-		s.deleteBlob(ctx, key)
-		switch {
-		case errors.Is(err, store.ErrQuotaExceeded):
-			s.metrics.QuotaRefused()
-			return errQuotaExceeded
-		case errors.Is(err, store.ErrNotFound):
-			return apperr.ErrVaultNotFound // deleted while the chunk was uploading
-		}
-		return err
-	}
-	if !inserted {
-		s.deleteBlob(ctx, key) // a concurrent upload of the same chunk won
-		return nil
-	}
-	s.metrics.ChunkStored(size)
 	return nil
+}
+
+// insertChunkError maps a failed InsertChunk to what the caller sees.
+func (s *Service) insertChunkError(err error) error {
+	switch {
+	case errors.Is(err, store.ErrQuotaExceeded):
+		s.metrics.QuotaRefused()
+		return errQuotaExceeded
+	case errors.Is(err, store.ErrNotFound):
+		return apperr.ErrVaultNotFound // deleted while the chunk was uploading
+	}
+	return err
 }
 
 // OpenChunk opens a chunk's bytes and returns its stored size, so callers
@@ -223,21 +252,7 @@ func (s *Service) Commit(ctx context.Context, userID, deviceID, vaultID string, 
 	if err != nil {
 		return nil, 0, err
 	}
-	results := make([]CommitResult, len(commits))
-	valid := make([]store.Version, 0, len(commits))
-	indexes := make([]int, 0, len(commits)) // indexes[j] is the position of valid[j] in commits
-	for i, c := range commits {
-		results[i].FileID = c.FileID
-		if verr := s.validateCommit(c); verr != nil {
-			results[i].Err = verr
-			s.metrics.Commit(metrics.CommitInvalid)
-			continue
-		}
-		c.VaultID = vaultID
-		c.DeviceID = deviceID
-		valid = append(valid, c)
-		indexes = append(indexes, i)
-	}
+	results, valid, indexes := s.screenCommits(vaultID, deviceID, commits)
 	if len(valid) == 0 {
 		return results, v.Seq, nil
 	}
@@ -250,29 +265,59 @@ func (s *Service) Commit(ctx context.Context, userID, deviceID, vaultID string, 
 	}
 	var newest int64
 	for j, out := range outs {
-		r := &results[indexes[j]]
-		switch out.Reason {
-		case store.CommitOK:
-			r.Seq = out.Seq
+		s.recordOutcome(&results[indexes[j]], out)
+		if out.Reason == store.CommitOK {
 			newest = max(newest, out.Seq)
-			s.metrics.Commit(metrics.CommitOK)
-		case store.CommitConflict:
-			r.Err = apperr.New(apperr.Conflict, "the file changed since the base version")
-			r.HeadVersionID = out.HeadVersionID
-			s.metrics.Commit(metrics.CommitConflict)
-		case store.CommitStaleEpoch:
-			r.Err = apperr.New(apperr.StaleEpoch, "the vault key epoch has changed")
-			s.metrics.Commit(metrics.CommitStaleEpoch)
-		case store.CommitMissingChunk:
-			r.Err = apperr.New(apperr.MissingChunk, "a referenced chunk is not on the server; upload it again")
-			s.metrics.Commit(metrics.CommitMissingChunk)
-		default:
-			r.Err = apperr.New(apperr.Invalid, "%s", out.Detail)
-			s.metrics.Commit(metrics.CommitInvalid)
 		}
 	}
 	s.publish(ctx, vaultID, newest)
 	return results, max(v.Seq, newest), nil
+}
+
+// screenCommits validates each commit. It returns one result per commit
+// (already failed for an invalid one), the valid commits stamped with the vault
+// and device, and indexes, where indexes[j] is the position of valid[j] in
+// commits.
+func (s *Service) screenCommits(vaultID, deviceID string, commits []store.Version) ([]CommitResult, []store.Version, []int) {
+	results := make([]CommitResult, len(commits))
+	valid := make([]store.Version, 0, len(commits))
+	indexes := make([]int, 0, len(commits))
+	for i, c := range commits {
+		results[i].FileID = c.FileID
+		if verr := s.validateCommit(c); verr != nil {
+			results[i].Err = verr
+			s.metrics.Commit(metrics.CommitInvalid)
+			continue
+		}
+		c.VaultID = vaultID
+		c.DeviceID = deviceID
+		valid = append(valid, c)
+		indexes = append(indexes, i)
+	}
+	return results, valid, indexes
+}
+
+// recordOutcome turns the store's verdict on one commit into its result and
+// counts it.
+func (s *Service) recordOutcome(r *CommitResult, out store.CommitOutcome) {
+	switch out.Reason {
+	case store.CommitOK:
+		r.Seq = out.Seq
+		s.metrics.Commit(metrics.CommitOK)
+	case store.CommitConflict:
+		r.Err = apperr.New(apperr.Conflict, "the file changed since the base version")
+		r.HeadVersionID = out.HeadVersionID
+		s.metrics.Commit(metrics.CommitConflict)
+	case store.CommitStaleEpoch:
+		r.Err = apperr.New(apperr.StaleEpoch, "the vault key epoch has changed")
+		s.metrics.Commit(metrics.CommitStaleEpoch)
+	case store.CommitMissingChunk:
+		r.Err = apperr.New(apperr.MissingChunk, "a referenced chunk is not on the server; upload it again")
+		s.metrics.Commit(metrics.CommitMissingChunk)
+	default:
+		r.Err = apperr.New(apperr.Invalid, "%s", out.Detail)
+		s.metrics.Commit(metrics.CommitInvalid)
+	}
 }
 
 // publish notifies vaultID's subscribers of seq, if any commit was accepted.
@@ -286,8 +331,18 @@ func (s *Service) publish(ctx context.Context, vaultID string, seq int64) {
 	}
 }
 
+// validateCommit applies the checks in order and returns the first failure.
 func (s *Service) validateCommit(c store.Version) *apperr.Error {
-	maxChunks := int(s.limits.MaxFileSizeBytes/ChunkSize) + 1
+	if err := validateCommitIDs(c); err != nil {
+		return err
+	}
+	if err := s.validateCommitMeta(c); err != nil {
+		return err
+	}
+	return s.validateCommitChunks(c)
+}
+
+func validateCommitIDs(c store.Version) *apperr.Error {
 	switch {
 	case len(c.FileID) != fileIDLen:
 		return apperr.New(apperr.Invalid, "file_id must be %d bytes", fileIDLen)
@@ -297,12 +352,25 @@ func (s *Service) validateCommit(c store.Version) *apperr.Error {
 		return apperr.New(apperr.Invalid, "base_version_id must be empty or %d bytes", versionIDLen)
 	case c.Epoch < 1:
 		return apperr.New(apperr.Invalid, "epoch must be at least 1")
+	}
+	return nil
+}
+
+func (s *Service) validateCommitMeta(c store.Version) *apperr.Error {
+	switch {
 	case len(c.EncMeta) == 0 || len(c.EncMeta) > MaxEncMetaBytes:
 		return apperr.New(apperr.Invalid, "enc_meta must be 1 to %d bytes", MaxEncMetaBytes)
 	case c.Size < 0:
 		return apperr.New(apperr.Invalid, "size must not be negative")
 	case c.Size > s.limits.MaxFileSizeBytes:
 		return apperr.New(apperr.TooLarge, "file exceeds the %d byte limit", s.limits.MaxFileSizeBytes)
+	}
+	return nil
+}
+
+func (s *Service) validateCommitChunks(c store.Version) *apperr.Error {
+	maxChunks := int(s.limits.MaxFileSizeBytes/ChunkSize) + 1
+	switch {
 	case c.Deleted && (len(c.ChunkIDs) > 0 || c.Size != 0):
 		return apperr.New(apperr.Invalid, "a deletion carries no chunks and no size")
 	case len(c.ChunkIDs) > maxChunks:
