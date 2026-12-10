@@ -255,22 +255,28 @@ func adminCmd(ctx context.Context, cfg config.Config, args []string, log *slog.L
 	})
 }
 
+// Terminal seams, replaced by tests.
+var (
+	isTerminal   = term.IsTerminal
+	readPassword = term.ReadPassword
+)
+
 // passwordInput prompts twice without echo when stdin is a terminal and the
 // command needs a password; otherwise the password is read from stdin.
 func passwordInput(args []string) (io.Reader, error) {
 	needs := len(args) >= 2 && (args[1] == "create" || args[1] == "set-password")
 	fd := int(os.Stdin.Fd())
-	if !needs || !term.IsTerminal(fd) {
+	if !needs || !isTerminal(fd) {
 		return os.Stdin, nil
 	}
 	fmt.Fprint(os.Stderr, "Password: ")
-	first, err := term.ReadPassword(fd)
+	first, err := readPassword(fd)
 	fmt.Fprintln(os.Stderr)
 	if err != nil {
 		return nil, err
 	}
 	fmt.Fprint(os.Stderr, "Repeat password: ")
-	second, err := term.ReadPassword(fd)
+	second, err := readPassword(fd)
 	fmt.Fprintln(os.Stderr)
 	if err != nil {
 		return nil, err
