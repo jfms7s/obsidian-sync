@@ -82,6 +82,15 @@ describe('ApiClient', () => {
     expect(err).toMatchObject({ code: ErrorCode.WRONG_PASSWORD, status: 403, message: 'wrong account password' });
   });
 
+  it('keeps the status text when a protobuf error has a code but no message, and refuses to send without a token', async () => {
+    const m = mock(() => errorResponse(409, ErrorCode.STALE_EPOCH, ''));
+    const err = await new ApiClient({ baseUrl: 'https://s', token: 't', fetch: m.fetch }).listVaults().catch((e: unknown) => e);
+    expect(err).toMatchObject({ code: ErrorCode.STALE_EPOCH, status: 409, message: 'HTTP 409' });
+    const none = await new ApiClient({ baseUrl: 'https://s', fetch: m.fetch }).listVaults().catch((e: unknown) => e);
+    expect(none).toMatchObject({ code: ErrorCode.UNAUTHORIZED, status: 0, message: 'not logged in' });
+    expect(m.seen).toHaveLength(1);
+  });
+
   it('maps a proxy error page to a code from its status', async () => {
     const m = mock(() => new Response('<html>bad gateway</html>', { status: 502, headers: { 'Content-Type': 'text/html' } }));
     const err = await new ApiClient({ baseUrl: 'https://s', token: 't', fetch: m.fetch }).listVaults().catch((e: unknown) => e);
