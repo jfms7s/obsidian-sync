@@ -239,58 +239,115 @@ func (c *Config) fillDerived() {
 	}
 }
 
+// addProblem records one validation failure.
+type addProblem func(format string, args ...any)
+
 // Validate reports every problem at once so an operator fixes them in one go.
 func (c Config) Validate() error {
 	var errs []error
 	add := func(format string, args ...any) { errs = append(errs, fmt.Errorf(format, args...)) }
+	for _, check := range []func(addProblem){
+		c.checkListen,
+		c.checkMetricsListen,
+		c.checkProfiling,
+		c.checkDataDir,
+		c.checkDatabaseURL,
+		c.checkDatabaseSynchronous,
+		c.checkBlobBackend,
+		c.checkCluster,
+		c.checkSizes,
+		c.checkRetention,
+		c.checkJobs,
+		c.checkLogLevel,
+		c.checkRateLimits,
+		c.checkTrustedProxies,
+	} {
+		check(add)
+	}
+	return errors.Join(errs...)
+}
 
+func (c Config) checkListen(add addProblem) {
 	if c.Listen == "" {
 		add("listen must not be empty")
 	}
-	if c.MetricsListen != "" {
-		if host, port, err := net.SplitHostPort(c.MetricsListen); err != nil || strings.ContainsAny(host, "/") {
-			add("metrics_listen %q is not host:port (such as :9090 or 127.0.0.1:9090)", c.MetricsListen)
-		} else if n, err := strconv.ParseUint(port, 10, 16); err != nil {
-			add("metrics_listen %q: the port must be a number from 0 to 65535", c.MetricsListen)
-		} else if n != 0 && c.MetricsListen == c.Listen {
-			add("metrics_listen must not be the same address as listen")
-		}
+}
+
+func (c Config) checkMetricsListen(add addProblem) {
+	if c.MetricsListen == "" {
+		return
 	}
+	host, port, err := net.SplitHostPort(c.MetricsListen)
+	if err != nil || strings.ContainsAny(host, "/") {
+		add("metrics_listen %q is not host:port (such as :9090 or 127.0.0.1:9090)", c.MetricsListen)
+		return
+	}
+	n, err := strconv.ParseUint(port, 10, 16)
+	if err != nil {
+		add("metrics_listen %q: the port must be a number from 0 to 65535", c.MetricsListen)
+		return
+	}
+	if n != 0 && c.MetricsListen == c.Listen {
+		add("metrics_listen must not be the same address as listen")
+	}
+}
+
+func (c Config) checkProfiling(add addProblem) {
 	if c.Profiling && c.MetricsListen == "" {
 		add("profiling needs metrics_listen: pprof is only served on the metrics listener")
 	}
+}
+
+func (c Config) checkDataDir(add addProblem) {
 	if c.DataDir == "" {
 		add("data_dir must not be empty")
 	}
-	// Only the scheme is ever echoed: the URL may carry credentials.
-	scheme := ""
-	if u, err := url.Parse(c.DatabaseURL); err != nil {
-		add("database_url is not a valid URL")
-	} else {
-		scheme = u.Scheme
-		switch u.Scheme {
-		case "file":
-		case "libsql", "http", "https":
-			// Kept for clustered mode, which brings a remote client back.
-			add("database_url %s:// is a remote database; remote databases are not supported yet (use a local file: URL)", u.Scheme)
-		default:
-			add("database_url scheme %q is not supported (use file:)", u.Scheme)
-		}
-		// The token is a full read/write credential for the database: never
-		// send it in clear beyond this host.
-		if u.Scheme == "http" && c.DatabaseAuthToken != "" && !isLoopbackHost(u.Hostname()) {
-			add("database_url must use https:// or libsql:// when an auth token is set (http:// is allowed only for a loopback host)")
-		}
+}
+
+// databaseScheme returns the scheme of database_url, or "" when it does not
+// parse. Only the scheme is ever echoed: the URL may carry credentials.
+func (c Config) databaseScheme() string {
+	u, err := url.Parse(c.DatabaseURL)
+	if err != nil {
+		return ""
 	}
+	return u.Scheme
+}
+
+func (c Config) checkDatabaseURL(add addProblem) {
+	u, err := url.Parse(c.DatabaseURL)
+	if err != nil {
+		add("database_url is not a valid URL")
+		return
+	}
+	switch u.Scheme {
+	case "file":
+	case "libsql", "http", "https":
+		// Kept for clustered mode, which brings a remote client back.
+		add("database_url %s:// is a remote database; remote databases are not supported yet (use a local file: URL)", u.Scheme)
+	default:
+		add("database_url scheme %q is not supported (use file:)", u.Scheme)
+	}
+	// The token is a full read/write credential for the database: never
+	// send it in clear beyond this host.
+	if u.Scheme == "http" && c.DatabaseAuthToken != "" && !isLoopbackHost(u.Hostname()) {
+		add("database_url must use https:// or libsql:// when an auth token is set (http:// is allowed only for a loopback host)")
+	}
+}
+
+func (c Config) checkDatabaseSynchronous(add addProblem) {
 	switch c.DatabaseSynchronous {
 	case "full":
 	case "normal":
-		if scheme != "file" && scheme != "" {
+		if scheme := c.databaseScheme(); scheme != "file" && scheme != "" {
 			add(`database_synchronous "normal" applies only to a local database file (database_url file:)`)
 		}
 	default:
 		add("database_synchronous %q is not one of full, normal", c.DatabaseSynchronous)
 	}
+}
+
+func (c Config) checkBlobBackend(add addProblem) {
 	switch c.BlobBackend {
 	case "fs":
 	case "s3":
@@ -298,20 +355,30 @@ func (c Config) Validate() error {
 	default:
 		add("blob_backend %q is not supported (use \"fs\")", c.BlobBackend)
 	}
-	if c.Cluster {
-		if c.BlobBackend == "s3" {
-			add("cluster mode is not available yet")
-		} else {
-			// The fs backend and its temp sweep assume one node owns data_dir.
-			add(`cluster mode is not available yet; when it arrives it requires blob_backend "s3" (the fs backend is single-node only)`)
-		}
+}
+
+func (c Config) checkCluster(add addProblem) {
+	if !c.Cluster {
+		return
 	}
+	if c.BlobBackend == "s3" {
+		add("cluster mode is not available yet")
+		return
+	}
+	// The fs backend and its temp sweep assume one node owns data_dir.
+	add(`cluster mode is not available yet; when it arrives it requires blob_backend "s3" (the fs backend is single-node only)`)
+}
+
+func (c Config) checkSizes(add addProblem) {
 	if c.DefaultQuotaBytes <= 0 {
 		add("default_quota_bytes must be positive")
 	}
 	if c.MaxFileSizeBytes <= 0 {
 		add("max_file_size_bytes must be positive")
 	}
+}
+
+func (c Config) checkRetention(add addProblem) {
 	if c.Retention.HistoryDays < 0 || c.Retention.HistoryMaxVersions < 0 {
 		add("retention history values must not be negative")
 	}
@@ -324,36 +391,48 @@ func (c Config) Validate() error {
 	if c.Retention.HistoryDays > maxDays || c.Retention.TrashDays > maxDays {
 		add("retention days must be at most %d", maxDays)
 	}
+}
+
+func (c Config) checkJobs(add addProblem) {
 	if c.GCGraceHours < 1 || c.GCGraceHours > maxHours {
 		add("gc_grace_hours must be between 1 and %d", maxHours)
 	}
 	if c.JobsIntervalMinutes < 1 || c.JobsIntervalMinutes > maxHours*60 {
 		add("jobs_interval_minutes must be between 1 and %d", maxHours*60)
 	}
+}
+
+func (c Config) checkLogLevel(add addProblem) {
 	switch c.LogLevel {
 	case "debug", "info", "warn", "error":
 	default:
 		add("log_level %q is not one of debug, info, warn, error", c.LogLevel)
 	}
-	validateLimit := func(name string, rps float64, burst int) {
-		// !(rps >= 0) also catches NaN.
-		if !(rps == 0 || (rps >= minRPS && rps <= maxRPS)) {
-			add("rate_limit.%s_rps must be 0 (disabled) or between %g and %g", name, minRPS, float64(maxRPS))
-		}
-		if rps != 0 && (burst < 1 || burst > maxBurst) {
-			add("rate_limit.%s_burst must be between 1 and %d", name, maxBurst)
-		} else if burst < 0 {
-			add("rate_limit.%s_burst must not be negative", name)
-		}
+}
+
+func (c Config) checkRateLimits(add addProblem) {
+	checkLimit(add, "device", c.RateLimit.DeviceRPS, c.RateLimit.DeviceBurst)
+	checkLimit(add, "ip", c.RateLimit.IPRPS, c.RateLimit.IPBurst)
+}
+
+func checkLimit(add addProblem, name string, rps float64, burst int) {
+	// !(rps >= 0) also catches NaN.
+	if !(rps == 0 || (rps >= minRPS && rps <= maxRPS)) {
+		add("rate_limit.%s_rps must be 0 (disabled) or between %g and %g", name, minRPS, float64(maxRPS))
 	}
-	validateLimit("device", c.RateLimit.DeviceRPS, c.RateLimit.DeviceBurst)
-	validateLimit("ip", c.RateLimit.IPRPS, c.RateLimit.IPBurst)
+	if rps != 0 && (burst < 1 || burst > maxBurst) {
+		add("rate_limit.%s_burst must be between 1 and %d", name, maxBurst)
+	} else if burst < 0 {
+		add("rate_limit.%s_burst must not be negative", name)
+	}
+}
+
+func (c Config) checkTrustedProxies(add addProblem) {
 	for _, p := range c.TrustedProxies {
 		if _, err := parseProxy(p); err != nil {
 			add("trusted_proxies: %q is not a CIDR or IP address", p)
 		}
 	}
-	return errors.Join(errs...)
 }
 
 // parseProxy parses a trusted proxy entry: a CIDR, or one address taken as a
