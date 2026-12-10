@@ -99,6 +99,16 @@ async function createKeys(s: Screen, passphrase: string): Promise<void> {
   await s.press('I have saved them');
 }
 
+/** The server's side of the device: its session's API and its vault. */
+async function serverView(s: Screen) {
+  return { vault: (await s.state.getVault())!, api: apiFor((await s.state.getSession())!) };
+}
+
+/** Presses a button of a modal the screen opened. */
+async function clickModalButton(modal: Modal, text: string): Promise<void> {
+  await modal.contentEl.settings.flatMap((x) => x.buttons).find((b) => b.text === text)!.click();
+}
+
 /** A signed-in, unlocked, syncing device on a new vault. */
 async function syncingDevice(user: { username: string; password: string }, opts: { clock?: Clock } = {}): Promise<Screen> {
   const s = await screen('laptop', opts);
@@ -297,7 +307,7 @@ describe('the settings tab', () => {
     await s.press('Delete on all devices'); // opens the confirmation
     const confirm = Modal.opened.at(-1)!;
     expect(confirm.contentEl.allText()).toMatch(/Delete these 60 files on all your devices/);
-    await confirm.contentEl.settings.flatMap((x) => x.buttons).find((b) => b.text === 'Delete on all devices')!.click();
+    await clickModalButton(confirm, 'Delete on all devices');
     await new Promise((r) => setTimeout(r, 100));
     await s.shell.engine!.runCycle();
     expect(await s.shell.heldDeletions()).toEqual([]);
@@ -324,8 +334,7 @@ describe('the settings tab', () => {
     expect(s.text()).toMatch(/Line 2 is skipped: !keep\.md/);
     expect(Notice.shown.some((n) => n.message.includes('1 line is skipped'))).toBe(true);
     await s.shell.engine!.runCycle();
-    const vault = (await s.state.getVault())!;
-    const api = apiFor((await s.state.getSession())!);
+    const { vault, api } = await serverView(s);
     expect((await api.heads(vault.vaultId, null)).heads).toHaveLength(2); // .obsyncignore and note.md, not big/data.md
     expect(s.shell.engine!.vaultIgnoreFile.globs).toEqual(['big/']);
     await s.render();
@@ -339,8 +348,7 @@ describe('the settings tab', () => {
     await s.adapter.write('.venv/lib/a.py', new TextEncoder().encode('x = 1\n'));
     await s.adapter.write('note.md', new TextEncoder().encode('note\n'));
     await s.shell.engine!.runCycle();
-    const vault = (await s.state.getVault())!;
-    const api = apiFor((await s.state.getSession())!);
+    const { vault, api } = await serverView(s);
     const live = async () => (await api.heads(vault.vaultId, null)).heads.filter((h) => !h.deleted).length;
     expect(await live()).toBe(2);
 
@@ -349,7 +357,7 @@ describe('the settings tab', () => {
     const offer = Modal.opened.at(-1)!;
     expect(offer.contentEl.allText()).toMatch(/The new rules match 1 synced file \(6 B\): \.venv\/lib\/a\.py/);
     expect(offer.contentEl.allText()).toMatch(/move their copies to the trash/);
-    await offer.contentEl.settings.flatMap((x) => x.buttons).find((b) => b.text === 'Cancel')!.click();
+    await clickModalButton(offer, 'Cancel');
     await s.shell.engine!.runCycle();
     expect(await live()).toBe(2);
 
@@ -361,7 +369,7 @@ describe('the settings tab', () => {
     s.type('Ignored files', '.venv/\n');
     await s.press('Save');
     const again = Modal.opened.at(-1)!;
-    await again.contentEl.settings.flatMap((x) => x.buttons).find((b) => b.text === 'Remove from server')!.click();
+    await clickModalButton(again, 'Remove from server');
     await new Promise((r) => setTimeout(r, 100));
     expect(Notice.shown.some((n) => n.message.includes('removing 1 synced file from the server'))).toBe(true);
     await s.shell.engine!.runCycle();
@@ -386,7 +394,7 @@ describe('the settings tab', () => {
     await buttons().find((b) => b.text === 'Restore all 3')!.click();
     const confirm = Modal.opened.at(-1)!;
     expect(confirm.contentEl.allText()).toMatch(/Restore the 3 files deleted on \S/);
-    await confirm.contentEl.settings.flatMap((x) => x.buttons).find((b) => b.text === 'Restore 3 files')!.click();
+    await clickModalButton(confirm, 'Restore 3 files');
     await new Promise((r) => setTimeout(r, 200));
     expect([...s.adapter.snapshot().keys()].sort()).toEqual(['a.md', 'b.md', 'c.md']);
     expect(Notice.shown.some((n) => n.message.includes('restored 3 of 3 files.'))).toBe(true);
@@ -429,8 +437,7 @@ describe('the settings tab', () => {
     expect(await s.shell.settingsSync()).toMatchObject({ core: { 'hotkeys.json': false }, pluginData: ['dataview'] });
 
     await s.shell.engine!.runCycle();
-    const vault = (await s.state.getVault())!;
-    const api = apiFor((await s.state.getSession())!);
+    const { vault, api } = await serverView(s);
     expect((await api.heads(vault.vaultId, null)).heads).toHaveLength(2); // app.json and dataview's data.json
 
     await flip('Sync Obsidian settings with my other devices'); // off again: the choices are kept
@@ -455,8 +462,7 @@ describe('the settings tab', () => {
     await s.button('Sign out').click(); // opens the confirmation
     const confirm = Modal.opened.at(-1)!;
     expect(confirm.contentEl.allText()).toMatch(/Sign out of Obsync/);
-    const confirmButton = confirm.contentEl.settings.flatMap((x) => x.buttons).find((b) => b.text === 'Sign out')!;
-    await confirmButton.click();
+    await clickModalButton(confirm, 'Sign out');
     // Signing out revokes the token on the server first: wait for it rather than a fixed time.
     await vi.waitFor(async () => expect(await s.state.getSession()).toBeUndefined(), { timeout: 5000 });
     expect(s.shell.engine).toBeNull();
@@ -581,6 +587,13 @@ describe('the settings tab', () => {
   describe('reset passphrase and recovery words', () => {
     const NEW = 'a brand new passphrase';
 
+    /** A syncing device with the account's key bundle as it is before any reset. */
+    async function deviceBeforeReset() {
+      const user = await newUser(srv);
+      const s = await syncingDevice(user);
+      const session = (await s.state.getSession())!;
+      return { user, s, session, before: await apiFor(session).getKeyBundle() };
+    }
     const fill = (s: Screen, pass: string, repeat: string, password: string) => {
       s.type('New passphrase', pass);
       s.type('Repeat the new passphrase', repeat);
@@ -643,10 +656,7 @@ describe('the settings tab', () => {
     }, 120_000);
 
     it('keeps the form and shows a notice when the account password is wrong, leaving the device unlocked', async () => {
-      const user = await newUser(srv);
-      const s = await syncingDevice(user);
-      const session = (await s.state.getSession())!;
-      const before = await apiFor(session).getKeyBundle();
+      const { s, session, before } = await deviceBeforeReset();
       fill(s, NEW, NEW, 'not the password');
       await s.press('Reset passphrase and recovery words');
       expect(Notice.shown.at(-1)?.message).toMatch(/account password is wrong/);
@@ -660,10 +670,7 @@ describe('the settings tab', () => {
     }, 120_000);
 
     it('keeps the form and shows no words when the upload fails on the network', async () => {
-      const user = await newUser(srv);
-      const s = await syncingDevice(user);
-      const session = (await s.state.getSession())!;
-      const before = await apiFor(session).getKeyBundle();
+      const { user, s, session, before } = await deviceBeforeReset();
       fill(s, NEW, NEW, user.password);
       s.net.failNextRequest('PUT', '/v1/keys');
       await s.press('Reset passphrase and recovery words');
@@ -683,10 +690,7 @@ describe('the settings tab', () => {
     }, 120_000);
 
     it('shows the new words on the next render when the upload landed but its response was lost', async () => {
-      const user = await newUser(srv);
-      const s = await syncingDevice(user);
-      const session = (await s.state.getSession())!;
-      const before = await apiFor(session).getKeyBundle();
+      const { user, s, session, before } = await deviceBeforeReset();
       fill(s, NEW, NEW, user.password);
       s.net.loseNextResponse('PUT', '/v1/keys');
       await s.press('Reset passphrase and recovery words');
