@@ -70,35 +70,31 @@ func TestDeviceLifecycle(t *testing.T) {
 	bob := storetest.SeedUser(t, st, "bob")
 	hash := bytes.Repeat([]byte{9}, 32)
 	dev := store.Device{ID: ids.New(), UserID: alice.ID, Name: "laptop", Platform: "linux"}
-	if err := st.CreateDevice(ctx, dev, hash); err != nil {
-		t.Fatal(err)
-	}
+	noErr(t, st.CreateDevice(ctx, dev, hash))
 	got, err := st.DeviceByTokenHash(ctx, hash)
 	if err != nil || got.ID != dev.ID || got.Revoked() || got.LastSeenAtMs != clk.Now().UnixMilli() {
 		t.Fatalf("got %+v, err %v", got, err)
 	}
-	if _, err := st.DeviceByTokenHash(ctx, bytes.Repeat([]byte{8}, 32)); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("unknown hash err = %v", err)
-	}
+	_, err = st.DeviceByTokenHash(ctx, bytes.Repeat([]byte{8}, 32))
+	expectNotFound(t, err, "unknown hash")
 
 	clk.Advance(time.Hour)
-	if err := st.TouchDevice(ctx, dev.ID); err != nil {
-		t.Fatal(err)
-	}
+	noErr(t, st.TouchDevice(ctx, dev.ID))
 	if got, _ := st.DeviceByTokenHash(ctx, hash); got.LastSeenAtMs != clk.Now().UnixMilli() {
 		t.Fatalf("last seen not updated: %+v", got)
 	}
 
-	if err := st.RevokeDevice(ctx, bob.ID, dev.ID); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("revoking another user's device err = %v", err)
-	}
-	if err := st.RevokeDevice(ctx, alice.ID, dev.ID); err != nil {
-		t.Fatal(err)
-	}
+	expectNotFound(t, st.RevokeDevice(ctx, bob.ID, dev.ID), "revoking another user's device")
+	noErr(t, st.RevokeDevice(ctx, alice.ID, dev.ID))
 	if got, _ := st.DeviceByTokenHash(ctx, hash); !got.Revoked() {
 		t.Fatal("device not revoked")
 	}
-	devices, err := st.ListDevices(ctx, alice.ID)
+	expectOneRevokedDevice(t, st, alice.ID)
+}
+
+func expectOneRevokedDevice(t *testing.T, st *store.Store, userID string) {
+	t.Helper()
+	devices, err := st.ListDevices(ctx, userID)
 	if err != nil || len(devices) != 1 || !devices[0].Revoked() {
 		t.Fatalf("devices = %+v, err %v", devices, err)
 	}
@@ -150,20 +146,10 @@ func TestPutKeyBundleRejectsBadPublicKeys(t *testing.T) {
 // bundle: the same keys both succeed, different keys yield ErrKeyMismatch.
 func TestPutKeyBundleConcurrentFirstUpload(t *testing.T) {
 	for i := 0; i < 5; i++ {
-		path := "file:" + filepath.Join(t.TempDir(), "meta.db")
-		a, err := store.Open(ctx, store.Options{URL: path})
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = a.Close() })
-		if err := a.Migrate(ctx); err != nil {
-			t.Fatal(err)
-		}
-		b, err := store.Open(ctx, store.Options{URL: path})
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = b.Close() })
+		path := filepath.Join(t.TempDir(), "meta.db")
+		a := openFile(t, path)
+		noErr(t, a.Migrate(ctx))
+		b := openFile(t, path)
 		u := storetest.SeedUser(t, a, "alice")
 
 		enc, sign := bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 32)
@@ -173,29 +159,42 @@ func TestPutKeyBundleConcurrentFirstUpload(t *testing.T) {
 			{PublicEncKey: enc, PublicSignKey: sign, Bundle: []byte("b")},
 			{PublicEncKey: other, PublicSignKey: sign, Bundle: []byte("c")},
 		}
-		stores := []*store.Store{a, b, a}
-		errs := make([]error, len(bundles))
-		var wg sync.WaitGroup
-		for j := range bundles {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				errs[j] = stores[j].PutKeyBundle(ctx, u.ID, bundles[j])
-			}()
-		}
-		wg.Wait()
+		errs := putBundlesConcurrently(u.ID, []*store.Store{a, b, a}, bundles)
 		got, err := a.KeyBundle(ctx, u.ID)
 		if err != nil {
 			t.Fatal(err)
 		}
-		for j, err := range errs {
-			sameAsStored := bytes.Equal(bundles[j].PublicEncKey, got.PublicEncKey)
-			switch {
-			case sameAsStored && err != nil:
-				t.Fatalf("round %d: put %d with the stored keys: %v", i, j, err)
-			case !sameAsStored && !errors.Is(err, store.ErrKeyMismatch):
-				t.Fatalf("round %d: put %d with other keys: err = %v, want ErrKeyMismatch", i, j, err)
-			}
+		expectBundleErrs(t, i, errs, bundles, got)
+	}
+}
+
+// putBundlesConcurrently stores bundles[j] through stores[j], all at once, and
+// returns what each put returned.
+func putBundlesConcurrently(userID string, stores []*store.Store, bundles []store.KeyBundle) []error {
+	errs := make([]error, len(bundles))
+	var wg sync.WaitGroup
+	for j := range bundles {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs[j] = stores[j].PutKeyBundle(ctx, userID, bundles[j])
+		}()
+	}
+	wg.Wait()
+	return errs
+}
+
+// expectBundleErrs checks that a put with the stored public keys succeeded and
+// one with other keys got ErrKeyMismatch; round names the round in failures.
+func expectBundleErrs(t *testing.T, round int, errs []error, bundles []store.KeyBundle, got store.KeyBundle) {
+	t.Helper()
+	for j, err := range errs {
+		sameAsStored := bytes.Equal(bundles[j].PublicEncKey, got.PublicEncKey)
+		switch {
+		case sameAsStored && err != nil:
+			t.Fatalf("round %d: put %d with the stored keys: %v", round, j, err)
+		case !sameAsStored && !errors.Is(err, store.ErrKeyMismatch):
+			t.Fatalf("round %d: put %d with other keys: err = %v, want ErrKeyMismatch", round, j, err)
 		}
 	}
 }
@@ -206,29 +205,30 @@ func TestRevokeAllDevices(t *testing.T) {
 	bob := storetest.SeedUser(t, st, "bob")
 	for i, u := range []store.User{alice, alice, alice, bob} {
 		dev := store.Device{ID: ids.New(), UserID: u.ID, Name: "d", Platform: "p"}
-		if err := st.CreateDevice(ctx, dev, bytes.Repeat([]byte{byte(i + 1)}, 32)); err != nil {
-			t.Fatal(err)
-		}
+		noErr(t, st.CreateDevice(ctx, dev, bytes.Repeat([]byte{byte(i + 1)}, 32)))
 	}
 	devices, _ := st.ListDevices(ctx, alice.ID)
-	if err := st.RevokeDevice(ctx, alice.ID, devices[0].ID); err != nil {
-		t.Fatal(err)
-	}
+	noErr(t, st.RevokeDevice(ctx, alice.ID, devices[0].ID))
 	n, err := st.RevokeAllDevices(ctx, alice.ID)
 	if err != nil || n != 2 {
 		t.Fatalf("revoked %d, err %v; want the 2 still active", n, err)
 	}
-	devices, _ = st.ListDevices(ctx, alice.ID)
-	for _, d := range devices {
-		if !d.Revoked() {
-			t.Fatalf("device %s still active", d.ID)
-		}
-	}
+	expectAllRevoked(t, st, alice.ID)
 	if bobs, _ := st.ListDevices(ctx, bob.ID); bobs[0].Revoked() {
 		t.Fatal("another user's device was revoked")
 	}
 	if n, err := st.RevokeAllDevices(ctx, alice.ID); err != nil || n != 0 {
 		t.Fatalf("second revoke-all = %d, err %v; want 0", n, err)
+	}
+}
+
+func expectAllRevoked(t *testing.T, st *store.Store, userID string) {
+	t.Helper()
+	devices, _ := st.ListDevices(ctx, userID)
+	for _, d := range devices {
+		if !d.Revoked() {
+			t.Fatalf("device %s still active", d.ID)
+		}
 	}
 }
 

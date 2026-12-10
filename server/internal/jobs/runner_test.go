@@ -604,6 +604,39 @@ func (s *blockingStore) DeadChunks(ctx context.Context, touchedBeforeMs int64, l
 // A pass holds the lease for minutes, not intervals, and renews it while it
 // runs: a copy of the database taken mid-pass blocks maintenance on the copy
 // only until that short lease runs out, and a long pass still keeps it.
+// expectShortPassLease fails unless the pass lease is held and lasts at most a
+// few minutes from now.
+func expectShortPassLease(t *testing.T, st *store.Store, clk *storetest.Clock) {
+	t.Helper()
+	until, held, err := st.LeaseExpiry(context.Background(), jobs.LeaseName)
+	if err != nil || !held {
+		t.Fatalf("lease during the pass: held=%v err=%v", held, err)
+	}
+	if ttl := until.Sub(clk.Now()); ttl > jobs.PassLeaseTTL || jobs.PassLeaseTTL > 15*time.Minute {
+		t.Fatalf("pass lease lasts %s (PassLeaseTTL %s), want at most a few minutes", ttl, jobs.PassLeaseTTL)
+	}
+}
+
+// waitLeaseRenewed waits until the lease expiry is more than half a pass lease
+// TTL ahead; advances is the number of clock advances so far, for the message.
+func waitLeaseRenewed(t *testing.T, st *store.Store, clk *storetest.Clock, advances int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		u, ok, err := st.LeaseExpiry(context.Background(), jobs.LeaseName)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok && u.Sub(clk.Now()) > jobs.PassLeaseTTL/2 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("lease not renewed after %d advances: until=%v held=%v now=%v", advances, u, ok, clk.Now())
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func TestPassRenewsAShortLeaseWhileItRuns(t *testing.T) {
 	ctx := context.Background()
 	st, clk := storetest.New(t)
@@ -622,31 +655,11 @@ func TestPassRenewsAShortLeaseWhileItRuns(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the pass never started")
 	}
-
-	until, held, err := st.LeaseExpiry(ctx, jobs.LeaseName)
-	if err != nil || !held {
-		t.Fatalf("lease during the pass: held=%v err=%v", held, err)
-	}
-	if ttl := until.Sub(clk.Now()); ttl > jobs.PassLeaseTTL || jobs.PassLeaseTTL > 15*time.Minute {
-		t.Fatalf("pass lease lasts %s (PassLeaseTTL %s), want at most a few minutes", ttl, jobs.PassLeaseTTL)
-	}
+	expectShortPassLease(t, st, clk)
 	// Run well past the first lease: each renewal moves the expiry on.
 	for i := 0; i < 3; i++ {
 		clk.Advance(jobs.PassLeaseTTL * 9 / 10)
-		deadline := time.Now().Add(5 * time.Second)
-		for {
-			u, ok, err := st.LeaseExpiry(ctx, jobs.LeaseName)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if ok && u.Sub(clk.Now()) > jobs.PassLeaseTTL/2 {
-				break
-			}
-			if time.Now().After(deadline) {
-				t.Fatalf("lease not renewed after %d advances: until=%v held=%v now=%v", i+1, u, ok, clk.Now())
-			}
-			time.Sleep(time.Millisecond)
-		}
+		waitLeaseRenewed(t, st, clk, i+1)
 	}
 	if ok, _ := st.AcquireLease(ctx, jobs.LeaseName, "other", time.Minute); ok {
 		t.Fatal("another process took the lease of a running pass")

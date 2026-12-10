@@ -47,6 +47,14 @@ func TestSnapshotCopiesTheDatabase(t *testing.T) {
 	if err != nil || len(users) != 2 {
 		t.Fatalf("users = %+v, err %v", users, err)
 	}
+	expectSnapshotChunks(t, snap, v.ID)
+	expectSnapshotCounts(t, snap)
+}
+
+// expectSnapshotChunks checks the snapshot has the three chunks of the
+// snapshot, none inserted after it was taken.
+func expectSnapshotChunks(t *testing.T, snap *store.Store, vaultID string) {
+	t.Helper()
 	refs, err := snap.ChunkRefs(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -55,13 +63,17 @@ func TestSnapshotCopiesTheDatabase(t *testing.T) {
 		t.Fatalf("chunk refs = %+v, want the three chunks of the snapshot", refs)
 	}
 	for _, r := range refs {
-		if r.VaultID != v.ID || r.BlobKey == "" || r.Size == 0 {
+		if r.VaultID != vaultID || r.BlobKey == "" || r.Size == 0 {
 			t.Fatalf("ref = %+v", r)
 		}
 		if bytes.Equal(r.ChunkID, storetest.ChunkID(4)) {
 			t.Fatal("snapshot has a chunk inserted after it was taken")
 		}
 	}
+}
+
+func expectSnapshotCounts(t *testing.T, snap *store.Store) {
+	t.Helper()
 	c, err := snap.ExportCounts(ctx)
 	if err != nil {
 		t.Fatal(err)

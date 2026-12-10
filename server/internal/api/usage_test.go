@@ -31,10 +31,7 @@ func TestAccountUsage(t *testing.T) {
 	bobs := e.createVault(bobTok)
 	e.putSizedChunk(bobTok, bobs, 0x04, 1000)
 
-	var got obsyncv1.GetUsageResponse
-	if status, apiErr := e.do("GET", "/v1/account/usage", aliceTok, nil, &got); status != http.StatusOK {
-		t.Fatalf("usage = %d %v", status, apiErr)
-	}
+	got := e.usage(aliceTok)
 	want, err := e.st.UsageBytes(ctx, alice.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -54,12 +51,26 @@ func TestAccountUsage(t *testing.T) {
 	}
 
 	// Bob sees only his own vault, and alice's bytes are not his.
-	if status, apiErr := e.do("GET", "/v1/account/usage", bobTok, nil, &got); status != http.StatusOK {
-		t.Fatalf("usage = %d %v", status, apiErr)
+	expectOnlyVault(t, e.usage(bobTok), bobs, 1000, bob.QuotaBytes)
+}
+
+// expectOnlyVault fails unless got reports exactly one vault and the given
+// used and quota bytes.
+func expectOnlyVault(t *testing.T, got *obsyncv1.GetUsageResponse, vault string, used, quota int64) {
+	t.Helper()
+	if got.UsedBytes != used || got.QuotaBytes != quota || len(got.Vaults) != 1 || got.Vaults[0].VaultId != vault {
+		t.Errorf("usage = %v", got)
 	}
-	if got.UsedBytes != 1000 || got.QuotaBytes != bob.QuotaBytes || len(got.Vaults) != 1 || got.Vaults[0].VaultId != bobs {
-		t.Errorf("bob's usage = %v", &got)
+}
+
+// usage fetches the account usage of the token's user.
+func (e *testEnv) usage(token string) *obsyncv1.GetUsageResponse {
+	e.t.Helper()
+	var got obsyncv1.GetUsageResponse
+	if status, apiErr := e.do("GET", "/v1/account/usage", token, nil, &got); status != http.StatusOK {
+		e.t.Fatalf("usage = %d %v", status, apiErr)
 	}
+	return &got
 }
 
 func TestAccountUsageEmpty(t *testing.T) {
