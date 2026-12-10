@@ -46,14 +46,22 @@ func TestCommitCreateThenUpdate(t *testing.T) {
 	if err != nil || len(changes) != 2 {
 		t.Fatalf("changes = %+v, err %v", changes, err)
 	}
-	c := changes[0]
-	if !bytes.Equal(c.VersionID, v1.VersionID) || c.Seq != 1 || len(c.ChunkIDs) != 2 ||
-		!bytes.Equal(c.ChunkIDs[0], storetest.ChunkID(1)) || !bytes.Equal(c.ChunkIDs[1], storetest.ChunkID(2)) ||
-		c.BaseVersionID != nil || c.DeviceID != "dev" || c.Epoch != 1 || string(c.EncMeta) != "meta" {
-		t.Fatalf("first change = %+v", c)
-	}
+	requireFirstChange(t, changes[0], v1)
 	if !bytes.Equal(changes[1].BaseVersionID, v1.VersionID) {
 		t.Fatalf("second change base = %x", changes[1].BaseVersionID)
+	}
+}
+
+// requireFirstChange checks the change a create of file 1 with chunks 1 and 2
+// leaves behind.
+func requireFirstChange(t *testing.T, c, created store.Version) {
+	t.Helper()
+	chunksOK := len(c.ChunkIDs) == 2 &&
+		bytes.Equal(c.ChunkIDs[0], storetest.ChunkID(1)) && bytes.Equal(c.ChunkIDs[1], storetest.ChunkID(2))
+	identityOK := bytes.Equal(c.VersionID, created.VersionID) && c.Seq == 1 && c.BaseVersionID == nil
+	metaOK := c.DeviceID == "dev" && c.Epoch == 1 && string(c.EncMeta) == "meta"
+	if !chunksOK || !identityOK || !metaOK {
+		t.Fatalf("first change = %+v", c)
 	}
 }
 
@@ -98,6 +106,13 @@ func TestCommitRetryIsIdempotent(t *testing.T) {
 	if out, err := f.st.Commit(ctx, reEncrypted); err != nil || !out.OK() || out.Seq != first.Seq {
 		t.Fatalf("re-encrypted retry = %+v, err %v", out, err)
 	}
+	requireTamperedRetriesInvalid(t, f, v)
+}
+
+// requireTamperedRetriesInvalid checks that each way of changing a stored
+// version while reusing its id is rejected as invalid.
+func requireTamperedRetriesInvalid(t *testing.T, f fixture, v store.Version) {
+	t.Helper()
 	tamper := map[string]func(*store.Version){
 		"chunks":    func(c *store.Version) { c.ChunkIDs = [][]byte{storetest.ChunkID(2)} },
 		"no chunks": func(c *store.Version) { c.ChunkIDs = nil },
@@ -362,10 +377,7 @@ func TestHistoryAndTrash(t *testing.T) {
 	tomb = storetest.MustCommit(t, f.st, tomb)
 	storetest.MustCommit(t, f.st, storetest.NewVersion(f.vault.ID, storetest.FileID(2), nil))
 
-	hist, err := f.st.History(ctx, f.vault.ID, storetest.FileID(1))
-	if err != nil || len(hist) != 3 || !hist[0].Deleted || hist[2].Seq != 1 || len(hist[1].ChunkIDs) != 1 {
-		t.Fatalf("history = %+v, err %v", hist, err)
-	}
+	requireHistoryOfFile1(t, f)
 	trash, err := f.st.Trash(ctx, f.vault.ID)
 	if err != nil || len(trash) != 1 || !bytes.Equal(trash[0].VersionID, tomb.VersionID) {
 		t.Fatalf("trash = %+v, err %v", trash, err)
@@ -375,6 +387,19 @@ func TestHistoryAndTrash(t *testing.T) {
 		t.Fatalf("heads = %+v", heads)
 	}
 
+	requireRecreateEmptiesTrash(t, f, tomb)
+}
+
+func requireHistoryOfFile1(t *testing.T, f fixture) {
+	t.Helper()
+	hist, err := f.st.History(ctx, f.vault.ID, storetest.FileID(1))
+	if err != nil || len(hist) != 3 || !hist[0].Deleted || hist[2].Seq != 1 || len(hist[1].ChunkIDs) != 1 {
+		t.Fatalf("history = %+v, err %v", hist, err)
+	}
+}
+
+func requireRecreateEmptiesTrash(t *testing.T, f fixture, tomb store.Version) {
+	t.Helper()
 	// Re-creating a deleted file uses the tombstone as its base.
 	storetest.MustCommit(t, f.st, storetest.NewVersion(f.vault.ID, storetest.FileID(1), tomb.VersionID, storetest.ChunkID(3)))
 	if trash, _ := f.st.Trash(ctx, f.vault.ID); len(trash) != 0 {
@@ -410,15 +435,7 @@ func withVault(vs []store.Version, vaultID string) []store.Version {
 func TestCommitAllMatchesCommittingOneByOne(t *testing.T) {
 	batch := commitBatch("")
 
-	one := newFixture(t)
-	var want []store.CommitOutcome
-	for _, v := range withVault(batch, one.vault.ID) {
-		out, err := one.st.Commit(ctx, v)
-		if err != nil {
-			t.Fatalf("commit: %v", err)
-		}
-		want = append(want, out)
-	}
+	want := commitOneByOne(t, batch)
 
 	all := newFixture(t)
 	got, err := all.st.CommitAll(ctx, withVault(batch, all.vault.ID))
@@ -429,8 +446,7 @@ func TestCommitAllMatchesCommittingOneByOne(t *testing.T) {
 		t.Fatalf("%d outcomes, want %d", len(got), len(want))
 	}
 	for i := range want {
-		if got[i].Reason != want[i].Reason || got[i].Seq != want[i].Seq ||
-			!bytes.Equal(got[i].HeadVersionID, want[i].HeadVersionID) || got[i].Detail != want[i].Detail {
+		if !sameOutcome(got[i], want[i]) {
 			t.Errorf("outcome %d = %+v, want %+v", i, got[i], want[i])
 		}
 	}
@@ -445,9 +461,34 @@ func TestCommitAllMatchesCommittingOneByOne(t *testing.T) {
 	if !bytes.Equal(got[2].HeadVersionID, batch[1].VersionID) {
 		t.Errorf("conflict head = %x, want the update made earlier in the batch", got[2].HeadVersionID)
 	}
-	changes, err := all.st.Changes(ctx, all.vault.ID, 0, 10)
-	if err != nil || len(changes) != 3 {
-		t.Fatalf("changes = %d, err %v; want 3", len(changes), err)
+	requireGaplessChanges(t, all, 3)
+}
+
+// commitOneByOne commits batch to a fresh vault one Commit at a time.
+func commitOneByOne(t *testing.T, batch []store.Version) []store.CommitOutcome {
+	t.Helper()
+	one := newFixture(t)
+	var outs []store.CommitOutcome
+	for _, v := range withVault(batch, one.vault.ID) {
+		out, err := one.st.Commit(ctx, v)
+		if err != nil {
+			t.Fatalf("commit: %v", err)
+		}
+		outs = append(outs, out)
+	}
+	return outs
+}
+
+func sameOutcome(a, b store.CommitOutcome) bool {
+	return a.Reason == b.Reason && a.Seq == b.Seq && a.Detail == b.Detail &&
+		bytes.Equal(a.HeadVersionID, b.HeadVersionID)
+}
+
+func requireGaplessChanges(t *testing.T, f fixture, n int) {
+	t.Helper()
+	changes, err := f.st.Changes(ctx, f.vault.ID, 0, 10)
+	if err != nil || len(changes) != n {
+		t.Fatalf("changes = %d, err %v; want %d", len(changes), err, n)
 	}
 	for i, c := range changes {
 		if c.Seq != int64(i+1) {
