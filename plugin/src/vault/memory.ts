@@ -4,7 +4,7 @@
 import { caseFold } from '../util/path';
 import type { Clock } from '../util/clock';
 import { systemClock } from '../util/clock';
-import type { AdapterEvent, Expect, FileStat, VaultAdapter } from './adapter';
+import { holdsExpectation, type AdapterEvent, type Expect, type FileStat, type VaultAdapter } from './adapter';
 
 interface MemoryAdapterOptions {
   /**
@@ -62,9 +62,7 @@ export class MemoryAdapter implements VaultAdapter {
   }
 
   private holds(e: Entry | undefined, expect?: Expect): boolean {
-    if (!expect) return true;
-    if ('absent' in expect) return e === undefined;
-    return e !== undefined && e.mtime === expect.mtime && e.data.length === expect.size;
+    return holdsExpectation(e ? { mtime: e.mtime, size: e.data.length } : null, expect);
   }
 
   private folderHoldsFiles(path: string): boolean {
