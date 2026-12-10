@@ -109,6 +109,13 @@ async function clickModalButton(modal: Modal, text: string): Promise<void> {
   await modal.contentEl.settings.flatMap((x) => x.buttons).find((b) => b.text === text)!.click();
 }
 
+/** Removes the files on the device, runs a sync cycle and re-renders the screen. */
+async function removeAndSync(s: Screen, paths: string[]): Promise<void> {
+  for (const p of paths) await s.adapter.remove(p);
+  await s.shell.engine!.runCycle();
+  await s.render();
+}
+
 /** A signed-in, unlocked, syncing device on a new vault. */
 async function syncingDevice(user: { username: string; password: string }, opts: { clock?: Clock } = {}): Promise<Screen> {
   const s = await screen('laptop', opts);
@@ -292,18 +299,14 @@ describe('the settings tab', () => {
     await s.shell.engine!.runCycle();
     expect(() => s.setting('Deletions on hold')).toThrow();
 
-    for (const p of notes) await s.adapter.remove(p);
-    await s.shell.engine!.runCycle();
-    await s.render();
+    await removeAndSync(s, notes);
     expect(s.setting('Deletions on hold').desc).toMatch(/^60 files deleted on this device/);
     await s.press('Restore here');
     await s.shell.engine!.runCycle();
     expect(s.adapter.snapshot().size).toBe(60);
     expect(() => s.setting('Deletions on hold')).toThrow();
 
-    for (const p of notes) await s.adapter.remove(p);
-    await s.shell.engine!.runCycle();
-    await s.render();
+    await removeAndSync(s, notes);
     await s.press('Delete on all devices'); // opens the confirmation
     const confirm = Modal.opened.at(-1)!;
     expect(confirm.contentEl.allText()).toMatch(/Delete these 60 files on all your devices/);
