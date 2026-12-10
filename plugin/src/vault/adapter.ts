@@ -76,6 +76,13 @@ export interface VaultAdapter {
  */
 export const isCoarseMtime = (mtime: number): boolean => mtime % 1000 === 0;
 
+/** Whether the file as it is now (null: absent) is what the caller expected; no expectation always holds. */
+export function holdsExpectation(cur: Pick<FileStat, 'mtime' | 'size'> | null, expect?: Expect): boolean {
+  if (!expect) return true;
+  if ('absent' in expect) return cur === null;
+  return cur !== null && cur.mtime === expect.mtime && cur.size === expect.size;
+}
+
 export function expectFor(stat: FileStat | null): Expect {
   return stat ? { mtime: stat.mtime, size: stat.size } : { absent: true };
 }

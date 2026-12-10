@@ -12,6 +12,14 @@ import { decodeText, DOWNLOAD_CONCURRENCY, downloadContent, isTextPath, prepareC
 
 const VAULT = '0123456789abcdef0123456789abcdef';
 
+/** A live remote version of a file made of the given chunks, as far as downloadContent looks at it. */
+function versionOf(chunkIds: Uint8Array[], size: number): RemoteVersion {
+  return {
+    fileId: new Uint8Array(32), versionId: new Uint8Array(16), baseVersionId: new Uint8Array(0), epoch: 1, encMeta: new Uint8Array(1),
+    chunkIds, size, deleted: false, deviceId: 'd', createdAtMs: 0, seq: 1,
+  };
+}
+
 describe('content', () => {
   it('splits at 4 MiB and gives an empty file no chunks', () => {
     expect(splitChunks(new Uint8Array(0))).toEqual([]);
@@ -47,10 +55,7 @@ describe('content', () => {
         return blobs.get(toHex(id))!;
       },
     } as unknown as ApiClient;
-    const v: RemoteVersion = {
-      fileId: new Uint8Array(32), versionId: new Uint8Array(16), baseVersionId: new Uint8Array(0), epoch: 1, encMeta: new Uint8Array(1),
-      chunkIds: prep.chunkIds, size: data.length, deleted: false, deviceId: 'd', createdAtMs: 0, seq: 1,
-    };
+    const v = versionOf(prep.chunkIds, data.length);
     expect(equalBytes(await downloadContent(api, ring, v, prep.contentHash), data)).toBe(true);
     expect(most).toBeGreaterThan(1);
     expect(most).toBeLessThanOrEqual(DOWNLOAD_CONCURRENCY);
@@ -71,10 +76,7 @@ describe('content', () => {
         return blobs.get(toHex(id))!;
       },
     } as unknown as ApiClient;
-    const v: RemoteVersion = {
-      fileId: new Uint8Array(32), versionId: new Uint8Array(16), baseVersionId: new Uint8Array(0), epoch: 1, encMeta: new Uint8Array(1),
-      chunkIds: prep.chunkIds, size: data.length, deleted: false, deviceId: 'd', createdAtMs: 0, seq: 1,
-    };
+    const v = versionOf(prep.chunkIds, data.length);
     // Compared byte by byte by hand: toEqual on a 4 MiB array takes ten seconds.
     expect(equalBytes(await downloadContent(api, ring, v, prep.contentHash), data)).toBe(true);
     await expect(downloadContent(api, ring, v, new Uint8Array(32))).rejects.toBeInstanceOf(CryptoError);

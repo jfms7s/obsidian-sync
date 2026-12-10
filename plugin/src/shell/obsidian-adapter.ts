@@ -17,7 +17,7 @@
 // path back (FileStat.path), and never creates a second file next to an NFD
 // one.
 import { TFile, TFolder, type EventRef, type FileManager, type Stat, type TAbstractFile, type Vault } from 'obsidian';
-import type { AdapterEvent, Expect, FileStat, VaultAdapter } from '../vault/adapter';
+import { holdsExpectation, type AdapterEvent, type Expect, type FileStat, type VaultAdapter } from '../vault/adapter';
 
 /** A renamed file waits under this suffix between the two steps of a case-only rename; recover() finishes an interrupted one. */
 export const TEMP_SUFFIX = '.obsync.tmp';
@@ -232,9 +232,7 @@ export class ObsidianAdapter implements VaultAdapter {
   }
 
   private holds(cur: Resolved | null, expect?: Expect): boolean {
-    if (!expect) return true;
-    if ('absent' in expect) return cur === null;
-    return cur !== null && cur.stat.mtime === expect.mtime && cur.stat.size === expect.size;
+    return holdsExpectation(cur?.stat ?? null, expect);
   }
 
   /**

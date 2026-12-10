@@ -1,19 +1,16 @@
 // Reconcile (spec §5.6): catching what events missed.
-import { afterAll, beforeAll, describe, expect, inject, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { FileRecord } from '../../src/state/store';
 import { toHex } from '../../src/util/bytes';
 import { pull } from '../../src/sync/pull';
 import { PushMemory, pushRound } from '../../src/sync/push';
 import { reconcile } from '../../src/sync/reconcile';
 import { ManualClock } from '../../src/util/clock';
-import { files, landedPendingOvertakenTwice, newDevice, newUser, remoteCommit, text } from '../helpers/fixture';
-import { startServer, type TestServer } from '../helpers/server';
+import { files, landedPendingOvertakenTwice, newDevice, newUser, pushNotes, remoteCommit, text } from '../helpers/fixture';
+import { useTestServer, type TestServer } from '../helpers/server';
 
 let srv: TestServer;
-beforeAll(async () => {
-  srv = await startServer(inject('obsyncBin'));
-});
-afterAll(() => srv?.stop());
+useTestServer((s) => (srv = s));
 
 it('queues files created, changed or deleted without events', async () => {
   const d = await newDevice(srv, await newUser(srv), { name: 'D', vault: 'create' });
@@ -195,11 +192,7 @@ describe('with whole-second mtimes', () => {
 
 it('reads no file record one by one and imports the naming key at most once for an unchanged vault', async () => {
   const d = await newDevice(srv, await newUser(srv), { name: 'D', vault: 'create' });
-  for (let i = 0; i < 12; i++) {
-    await d.adapter.write(`n${i}.md`, text(`${i}\n`));
-    await d.state.markDirty(`n${i}.md`);
-  }
-  await pushRound(d.ctx, new PushMemory());
+  await pushNotes(d, 12);
   await pull(d.ctx); // its own commits come back once; after that the change log is quiet
   const getFile = vi.spyOn(d.state, 'getFile');
   const importKey = vi.spyOn(crypto.subtle, 'importKey');

@@ -1,6 +1,6 @@
 // Which setup screen the settings tab shows next, against the real server.
 import { IDBFactory } from 'fake-indexeddb';
-import { afterAll, beforeAll, describe, expect, inject, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { NetworkError } from '../../src/api/errors';
 import * as account from '../../src/services/account';
 import { chooseVault, createVault } from '../../src/services/vaults';
@@ -10,13 +10,10 @@ import { generateUserKeys } from '../../src/crypto/userkeys';
 import { seededRandom } from '../../src/util/random';
 import { Net } from '../helpers/net';
 import { newUser, TEST_ARGON2, PASSPHRASE } from '../helpers/fixture';
-import { startServer, type TestServer } from '../helpers/server';
+import { useTestServer, type TestServer } from '../helpers/server';
 
 let srv: TestServer;
-beforeAll(async () => {
-  srv = await startServer(inject('obsyncBin'));
-});
-afterAll(() => srv?.stop());
+useTestServer((s) => (srv = s));
 
 describe('nextStep', () => {
   it('walks a first device through login, key setup, the recovery words and the vault', async () => {

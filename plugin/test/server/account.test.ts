@@ -1,6 +1,6 @@
 // Account, key and vault services (what plan 3's settings tab calls), against the real server.
 import { IDBFactory } from 'fake-indexeddb';
-import { afterAll, beforeAll, describe, expect, inject, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { ApiError, ErrorCode, NetworkError } from '../../src/api/errors';
 import { encryptVaultName } from '../../src/crypto/objects';
 import { CryptoError } from '../../src/crypto/primitives';
@@ -15,16 +15,12 @@ import { LocalState } from '../../src/state/store';
 import { toHex } from '../../src/util/bytes';
 import { seededRandom } from '../../src/util/random';
 import { Net } from '../helpers/net';
-import { startServer, type TestServer } from '../helpers/server';
+import { useTestServer, type TestServer } from '../helpers/server';
 
 const TEST_ARGON2 = { memoryKib: 8192, iterations: 1, parallelism: 1 };
 
 let srv: TestServer;
-beforeAll(async () => {
-  srv = await startServer(inject('obsyncBin'));
-  await srv.createUser('carol', 'carol-password');
-});
-afterAll(() => srv?.stop());
+useTestServer((s) => (srv = s), { setup: async (s) => s.createUser('carol', 'carol-password') });
 
 const newState = (name: string) => LocalState.open(new IDBFactory(), name);
 

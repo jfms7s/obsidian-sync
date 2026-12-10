@@ -119,6 +119,15 @@ export function trackChanges(dev: Device): () => Promise<void> {
  * refuse (a device with other rules, or a malicious one). Returns the new
  * version id.
  */
+/** Writes n0.md ... n{count-1}.md on the device, marks them dirty and pushes them in one round. */
+export async function pushNotes(d: Device, count: number): Promise<void> {
+  for (let i = 0; i < count; i++) {
+    await d.adapter.write(`n${i}.md`, text(`${i}\n`));
+    await d.state.markDirty(`n${i}.md`);
+  }
+  await pushRound(d.ctx, new PushMemory());
+}
+
 export async function remoteCommit(
   dev: Device, path: string, content: Uint8Array | null, deviceName = 'Remote', metaOverride: Partial<FileMeta> = {}, o: { anyPath?: boolean } = {},
 ): Promise<Uint8Array> {

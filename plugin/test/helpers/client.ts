@@ -1,9 +1,11 @@
 // Simulated devices running the real engine (no UI): a fixture Device plus
 // a SyncEngine over the same state, adapter and network.
+import { expect } from 'vitest';
+import { keyringFromStored } from '../../src/services/vaults';
 import { SyncEngine } from '../../src/sync/engine';
 import type { RestartBase } from '../../src/sync/settings-files';
 import { SETTINGS_SYNC_OFF, type SettingsSyncPolicy } from '../../src/vault/config-policy';
-import { newDevice, type Device, type DeviceOptions, type User } from './fixture';
+import { files, newDevice, newUser, text, type Device, type DeviceOptions, type User } from './fixture';
 import type { TestServer } from './server';
 
 export interface SimClient extends Device {
@@ -78,6 +80,60 @@ export async function makeClient(srv: TestServer, user: User, o: ClientOptions):
 }
 
 /** Runs cycles on every client, round-robin, until a full round changes nothing and nothing is queued. */
+/** A Laptop and a Phone of a fresh user on one vault; the options say which of them are case-insensitive. */
+export async function makePair(
+  srv: TestServer,
+  opts: { caseInsensitiveA?: boolean; caseInsensitiveB?: boolean } = {},
+): Promise<[SimClient, SimClient]> {
+  const user = await newUser(srv);
+  const a = await makeClient(srv, user, { name: 'Laptop', vault: 'create', caseInsensitive: opts.caseInsensitiveA ?? false });
+  const b = await makeClient(srv, user, { name: 'Phone', vault: a.vaultId, caseInsensitive: opts.caseInsensitiveB ?? false });
+  return [a, b];
+}
+
+/** One device "A" of a fresh user on a new vault, with the vault's keyring. */
+export async function makeSolo(srv: TestServer, opts: { caseInsensitive?: boolean; coarseMtime?: boolean } = {}) {
+  const user = await newUser(srv);
+  const a = await makeClient(srv, user, { name: 'A', vault: 'create', ...opts });
+  return { user, a, ring: await keyringFromStored((await a.state.getVault())!) };
+}
+
+/** Devices "A" and "B" of a fresh user on one vault, with the vault's keyring. */
+export async function makeDuo(srv: TestServer) {
+  const { user, a, ring } = await makeSolo(srv);
+  const b = await makeClient(srv, user, { name: 'B', vault: a.vaultId });
+  return { user, a, b, ring };
+}
+
+/** Writes n.md as v1 then v2 on a, settling the group after each. */
+export async function writeTwoVersions(a: SimClient, group: SimClient[]): Promise<void> {
+  await a.adapter.write('n.md', text('v1\n'));
+  await settle(group);
+  await a.adapter.write('n.md', text('v2\n'));
+  await settle(group);
+}
+
+/** Expects the same files on every device. */
+export function expectFilesOn(devices: SimClient[], expected: Record<string, string>): void {
+  for (const d of devices) expect(files(d.adapter)).toEqual(expected);
+}
+
+/** b (the phone) writes readme.md and a (the laptop) README.md; b syncs first, then both settle. */
+export async function collideReadmeCases(a: SimClient, b: SimClient): Promise<void> {
+  await b.adapter.write('readme.md', text('lower\n'));
+  await a.adapter.write('README.md', text('upper\n'));
+  await b.engine.runCycle();
+  await settle([a, b]);
+}
+
+/** a writes todo.md, both settle, a renames it to TODO.md, both settle. */
+export async function renameTodoCase(a: SimClient, b: SimClient): Promise<void> {
+  await a.adapter.write('todo.md', text('- milk\n'));
+  await settle([a, b]);
+  await a.adapter.rename('todo.md', 'TODO.md');
+  await settle([a, b]);
+}
+
 export async function settle(clients: SimClient[], maxRounds = 20): Promise<void> {
   for (let round = 0; round < maxRounds; round++) {
     const before = await Promise.all(clients.map(fingerprint));

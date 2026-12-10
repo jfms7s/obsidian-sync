@@ -1,17 +1,14 @@
 // A server restored from a backup, after which another device pushes the
 // vault's seq past every other device's cursor (so "vault_seq < cursor"
 // cannot reveal it). Newer local edits must survive and be pushed again.
-import { afterAll, beforeAll, expect, inject, it } from 'vitest';
+import { expect, it } from 'vitest';
 import { CONFLICT_COPY_PATTERN } from '../../src/util/path';
 import { makeClient, settle } from '../helpers/client';
 import { files, newUser, text } from '../helpers/fixture';
-import { startServer, type TestServer } from '../helpers/server';
+import { useTestServer, type TestServer } from '../helpers/server';
 
 let srv: TestServer;
-beforeAll(async () => {
-  srv = await startServer(inject('obsyncBin'));
-});
-afterAll(() => srv?.stop());
+useTestServer((s) => (srv = s));
 
 it('notices a restored server even when the seq has moved past the cursor, and keeps newer local edits', async () => {
   const user = await newUser(srv);

@@ -1,7 +1,7 @@
 // Pull and the apply table of spec §5.5, against the real server.
 import { rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, inject, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { fileIdFor } from '../../src/crypto/objects';
 import { fromHex, toHex } from '../../src/util/bytes';
 import { applyVersion } from '../../src/sync/apply';
@@ -9,17 +9,34 @@ import { ServerRollbackError } from '../../src/sync/context';
 import { newestPerFile, PREFETCH_VERSIONS, pull, resolveConflict } from '../../src/sync/pull';
 import { PushMemory, pushRound } from '../../src/sync/push';
 import type { RemoteVersion } from '../../src/api/types';
-import { files, landedPendingOvertakenTwice, nameKeepingCollision, newDevice, newUser, remoteCommit, text, type Device } from '../helpers/fixture';
-import { startServer, type TestServer } from '../helpers/server';
+import { files, landedPendingOvertakenTwice, nameKeepingCollision, newDevice, newUser, pushNotes, remoteCommit, text, type Device } from '../helpers/fixture';
+import { useTestServer, type TestServer } from '../helpers/server';
 
 let srv: TestServer;
-beforeAll(async () => {
-  srv = await startServer(inject('obsyncBin'));
-});
-afterAll(() => srv?.stop());
+useTestServer((s) => (srv = s));
 
 async function device(o: { caseInsensitive?: boolean; ignoreGlobs?: string[]; maxFileBytes?: number } = {}): Promise<Device> {
   return newDevice(srv, await newUser(srv), { name: 'Here', vault: 'create', ...o });
+}
+
+/** A device with a size limit that has pulled a.md and then a remote version of it over the limit. */
+async function deviceWithTooLargeRemote(): Promise<Device> {
+  const d = await device({ maxFileBytes: 10 });
+  await remoteCommit(d, 'a.md', text('one\n'));
+  await pull(d.ctx);
+  await remoteCommit(d, 'a.md', text('far too large\n'));
+  await pull(d.ctx);
+  return d;
+}
+
+/** The device pulls a base of Notes/a.md, then edits it (after `beforeEdit`) while Work PC commits another edit, and pulls. */
+async function editAgainstWorkPc(d: Device, beforeEdit: () => Promise<unknown> = async () => {}): Promise<void> {
+  await remoteCommit(d, 'Notes/a.md', text('base\n'));
+  await pull(d.ctx);
+  await beforeEdit();
+  await d.adapter.write('Notes/a.md', text('mine\n'));
+  await remoteCommit(d, 'Notes/a.md', text('theirs\n'), 'Work PC');
+  await pull(d.ctx);
 }
 
 /** a.md is at y with the other device's edits, without a conflict, and pushing does not revert them. */
@@ -87,23 +104,14 @@ describe('pull', () => {
 
   it('writes a conflict copy named after the remote device for overlapping edits', async () => {
     const d = await device();
-    await remoteCommit(d, 'Notes/a.md', text('base\n'));
-    await pull(d.ctx);
-    await d.adapter.write('Notes/a.md', text('mine\n'));
-    await remoteCommit(d, 'Notes/a.md', text('theirs\n'), 'Work PC');
-    await pull(d.ctx);
+    await editAgainstWorkPc(d);
     expect(files(d.adapter)).toEqual({ 'Notes/a.md': 'mine\n', 'Notes/a (conflict Work PC 2026-01-02 0304).md': 'theirs\n' });
     expect(await dirtyPaths(d)).toEqual(['Notes/a (conflict Work PC 2026-01-02 0304).md', 'Notes/a.md']);
   });
 
   it('takes the next conflict copy name when a folder holds the first one', async () => {
     const d = await device();
-    await remoteCommit(d, 'Notes/a.md', text('base\n'));
-    await pull(d.ctx);
-    await d.adapter.write('Notes/a (conflict Work PC 2026-01-02 0304).md/inside.md', text('a folder by that name\n'));
-    await d.adapter.write('Notes/a.md', text('mine\n'));
-    await remoteCommit(d, 'Notes/a.md', text('theirs\n'), 'Work PC');
-    await pull(d.ctx);
+    await editAgainstWorkPc(d, () => d.adapter.write('Notes/a (conflict Work PC 2026-01-02 0304).md/inside.md', text('a folder by that name\n')));
     expect(files(d.adapter)).toEqual({
       'Notes/a.md': 'mine\n',
       'Notes/a (conflict Work PC 2026-01-02 0304).md/inside.md': 'a folder by that name\n',
@@ -237,11 +245,7 @@ describe('pull', () => {
 
   it('does not download its own versions again when they come back', async () => {
     const d = await device();
-    for (let i = 0; i < 5; i++) {
-      await d.adapter.write(`n${i}.md`, text(`${i}\n`));
-      await d.state.markDirty(`n${i}.md`);
-    }
-    await pushRound(d.ctx, new PushMemory());
+    await pushNotes(d, 5);
     const before = d.net.count('GET', '/chunks/');
     await pull(d.ctx);
     expect(d.net.count('GET', '/chunks/')).toBe(before);
@@ -278,21 +282,13 @@ describe('pull', () => {
   });
 
   it('leaves an unchanged local file alone when the remote version is over the device size limit', async () => {
-    const d = await device({ maxFileBytes: 10 });
-    await remoteCommit(d, 'a.md', text('one\n'));
-    await pull(d.ctx);
-    await remoteCommit(d, 'a.md', text('far too large\n'));
-    await pull(d.ctx);
+    const d = await deviceWithTooLargeRemote();
     expect(files(d.adapter)).toEqual({ 'a.md': 'one\n' });
     expect(await dirtyPaths(d)).toEqual([]);
   });
 
   it('tells the user that a local edit of a file too large to download here is not synced', async () => {
-    const d = await device({ maxFileBytes: 10 });
-    await remoteCommit(d, 'a.md', text('one\n'));
-    await pull(d.ctx);
-    await remoteCommit(d, 'a.md', text('far too large\n'));
-    await pull(d.ctx);
+    const d = await deviceWithTooLargeRemote();
     const notices = () => d.events.filter((e) => e.type === 'notice' && e.code === 'TOO_LARGE' && e.path === 'a.md');
     expect(notices()).toHaveLength(1);
     await d.adapter.write('a.md', text('mine\n'));
@@ -462,6 +458,16 @@ describe('the version a deletion removed', () => {
     await pushRound(d.ctx, new PushMemory());
   };
 
+  /** A device that pushed a.md (version v1) and then removed it locally; the deletion is not pushed yet. */
+  async function pushedThenRemoved(): Promise<{ d: Device; v1: string | null }> {
+    const d = await device();
+    await d.adapter.write('a.md', text('one\n'));
+    await push(d, 'a.md');
+    const v1 = (await recOf(d, 'a.md'))!.versionId;
+    await d.adapter.remove('a.md');
+    return { d, v1 };
+  }
+
   it('is recorded from an incoming deletion, and dropped when the file is made again', async () => {
     const d = await device();
     const v1 = toHex(await remoteCommit(d, 'a.md', text('one\n')));
@@ -476,11 +482,7 @@ describe('the version a deletion removed', () => {
   });
 
   it('is recorded when this device commits a deletion, and dropped when it makes the file again', async () => {
-    const d = await device();
-    await d.adapter.write('a.md', text('one\n'));
-    await push(d, 'a.md');
-    const v1 = (await recOf(d, 'a.md'))!.versionId;
-    await d.adapter.remove('a.md');
+    const { d, v1 } = await pushedThenRemoved();
     await push(d, 'a.md');
     expect(await recOf(d, 'a.md')).toMatchObject({ deleted: true, deletedVersionId: v1 });
     await d.adapter.write('a.md', text('again\n'));
@@ -490,11 +492,7 @@ describe('the version a deletion removed', () => {
   });
 
   it('is recorded when this device adopts its own deletion whose response was lost', async () => {
-    const d = await device();
-    await d.adapter.write('a.md', text('one\n'));
-    await push(d, 'a.md');
-    const v1 = (await recOf(d, 'a.md'))!.versionId;
-    await d.adapter.remove('a.md');
+    const { d, v1 } = await pushedThenRemoved();
     const lost = d.net.loseNextResponse('POST', '/commit');
     await push(d, 'a.md').catch(() => undefined);
     expect(lost.fired).toBe(true);

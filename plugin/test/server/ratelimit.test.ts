@@ -1,16 +1,12 @@
 // The server's per-device rate limit, switched on, against the client's Retry-After handling.
-import { afterAll, beforeAll, expect, inject, it } from 'vitest';
+import { expect, it } from 'vitest';
 import { ApiClient } from '../../src/api/client';
 import { ErrorCode } from '../../src/api/errors';
 import { Net } from '../helpers/net';
-import { startServer, type TestServer } from '../helpers/server';
+import { useTestServer, type TestServer } from '../helpers/server';
 
 let srv: TestServer;
-beforeAll(async () => {
-  srv = await startServer(inject('obsyncBin'), { env: { OBSYNC_RATE_LIMIT_DEVICE_RPS: '1', OBSYNC_RATE_LIMIT_DEVICE_BURST: '3' } });
-  await srv.createUser('busy', 'busy-password');
-});
-afterAll(() => srv?.stop());
+useTestServer((s) => (srv = s), { env: { OBSYNC_RATE_LIMIT_DEVICE_RPS: '1', OBSYNC_RATE_LIMIT_DEVICE_BURST: '3' }, setup: async (s) => s.createUser('busy', 'busy-password') });
 
 it('gets 429 with Retry-After, sends nothing until it has passed, then succeeds', async () => {
   const net = new Net();

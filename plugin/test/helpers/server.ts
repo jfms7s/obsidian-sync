@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
+import { afterAll, beforeAll, inject } from 'vitest';
 
 export interface TestServer {
   url: string;
@@ -261,4 +262,22 @@ export async function startServer(bin: string, opts: { env?: Record<string, stri
       for (const d of [dataDir, ...snapshots]) rmSync(d, { recursive: true, force: true });
     },
   };
+}
+
+/**
+ * Starts a server before the file's tests and stops it after them. `assign`
+ * receives the running server (the file keeps it in a `let`); `setup` runs once
+ * on it, e.g. to create users.
+ */
+export function useTestServer(
+  assign: (srv: TestServer) => void,
+  opts: { env?: Record<string, string>; setup?: (srv: TestServer) => Promise<void> } = {},
+): void {
+  let srv: TestServer | undefined;
+  beforeAll(async () => {
+    srv = await startServer(inject('obsyncBin'), opts.env ? { env: opts.env } : {});
+    assign(srv);
+    await opts.setup?.(srv);
+  });
+  afterAll(() => srv?.stop());
 }

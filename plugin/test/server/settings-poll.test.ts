@@ -1,18 +1,15 @@
 // Obsidian reports no event for its config folder, so the engine looks at
 // the settings files the policy syncs every 30 seconds (spec D5).
-import { afterAll, beforeAll, describe, expect, inject, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { SETTINGS_POLL_MS } from '../../src/sync/engine';
 import type { ManualClock } from '../../src/util/clock';
 import { defaultSettingsSyncPolicy, SETTINGS_SYNC_OFF } from '../../src/vault/config-policy';
 import { makeClient, settle } from '../helpers/client';
 import { files, newUser, text } from '../helpers/fixture';
-import { startServer, type TestServer } from '../helpers/server';
+import { useTestServer, type TestServer } from '../helpers/server';
 
 let srv: TestServer;
-beforeAll(async () => {
-  srv = await startServer(inject('obsyncBin'));
-});
-afterAll(() => srv?.stop());
+useTestServer((s) => (srv = s));
 
 const HOTKEYS = '.obsidian/hotkeys.json';
 const policy = { ...defaultSettingsSyncPolicy(false), pluginData: ['dataview'] };

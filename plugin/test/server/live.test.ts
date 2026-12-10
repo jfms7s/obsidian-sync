@@ -1,17 +1,13 @@
 // Real time: autonomous engines with WebSockets, real timers (spec §1.2:
 // edits appear on other online devices within a few seconds).
-import { afterAll, beforeAll, expect, inject, it } from 'vitest';
+import { expect, it } from 'vitest';
 import { systemClock } from '../../src/util/clock';
 import { makeClient, type SimClient } from '../helpers/client';
 import { files, text } from '../helpers/fixture';
-import { startServer, type TestServer } from '../helpers/server';
+import { useTestServer, type TestServer } from '../helpers/server';
 
 let srv: TestServer;
-beforeAll(async () => {
-  srv = await startServer(inject('obsyncBin'));
-  await srv.createUser('live', 'live-password');
-});
-afterAll(() => srv?.stop());
+useTestServer((s) => (srv = s), { setup: async (s) => s.createUser('live', 'live-password') });
 
 async function waitFor(cond: () => boolean | Promise<boolean>, ms: number): Promise<number> {
   const start = Date.now();

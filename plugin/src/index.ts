@@ -15,7 +15,7 @@ export type { EngineEvent, NoticeCode, SyncStatus } from './sync/events';
 export { systemClock, type Clock } from './util/clock';
 export { cryptoRandom, type Random } from './util/random';
 export { CONFLICT_COPY_PATTERN, normalizePath } from './util/path';
-export { expectFor, type AdapterEvent, type Expect, type FileStat, type VaultAdapter } from './vault/adapter';
+export { expectFor, holdsExpectation, type AdapterEvent, type Expect, type FileStat, type VaultAdapter } from './vault/adapter';
 export { DEFAULT_IGNORES, IgnoreRules, InvalidIgnorePatternError, ONLY_MARKER_FILE, parseIgnoreFile, validateIgnorePattern, VAULT_IGNORE_FILE } from './vault/ignore';
 // In-memory adapter for tests and tooling, not for real vaults.
 export { MemoryAdapter } from './vault/memory';

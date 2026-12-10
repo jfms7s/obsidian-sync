@@ -1,19 +1,15 @@
 // ApiClient against the real server: the wire contract as built.
-import { afterAll, beforeAll, describe, expect, inject, it } from 'vitest';
+import { beforeAll, describe, expect, it } from 'vitest';
 import { ApiClient } from '../../src/api/client';
 import { ErrorCode, NetworkError } from '../../src/api/errors';
 import type { KeyBundleFields } from '../../src/api/types';
 import { seededRandom } from '../../src/util/random';
 import { Net } from '../helpers/net';
 import { totpCode } from '../helpers/totp';
-import { startServer, type TestServer } from '../helpers/server';
+import { useTestServer, type TestServer } from '../helpers/server';
 
 let srv: TestServer;
-beforeAll(async () => {
-  srv = await startServer(inject('obsyncBin'));
-  await srv.createUser('alice', 'alice-password');
-});
-afterAll(() => srv?.stop());
+useTestServer((s) => (srv = s), { setup: async (s) => s.createUser('alice', 'alice-password') });
 
 const r = seededRandom(1);
 const bundle = (): KeyBundleFields => ({

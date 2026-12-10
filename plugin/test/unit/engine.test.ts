@@ -2,21 +2,20 @@
 // backoff with jitter, Retry-After, and the errors that stop sync.
 import { IDBFactory } from 'fake-indexeddb';
 import { describe, expect, it, vi } from 'vitest';
-import { create, toBinary, type MessageInitShape } from '@bufbuild/protobuf';
 import type { ApiClient } from '../../src/api/client';
 import { ApiError, ErrorCode, NetworkError } from '../../src/api/errors';
-import type { WebSocketFactory, WebSocketLike } from '../../src/api/hub';
+import type { WebSocketFactory } from '../../src/api/hub';
 import type { ChangesPage, HeadsPage, RemoteVersion } from '../../src/api/types';
-import { ServerFrameSchema } from '../../src/gen/obsync/v1/obsync_pb';
 import { encryptMeta, fileIdFor } from '../../src/crypto/objects';
-import { buildKeyring, epochKeys, MissingEpochKeyError } from '../../src/crypto/vaultkeys';
+import { buildKeyring, epochKeys, MissingEpochKeyError, type VaultKeyring } from '../../src/crypto/vaultkeys';
 import { LocalState } from '../../src/state/store';
 import { SyncEngine } from '../../src/sync/engine';
 import type { EngineEvent } from '../../src/sync/events';
 import { toHex } from '../../src/util/bytes';
 import { ManualClock } from '../../src/util/clock';
-import { seededRandom } from '../../src/util/random';
+import { seededRandom, type Random } from '../../src/util/random';
 import { MemoryAdapter } from '../../src/vault/memory';
+import { FakeSocket as HubSocket } from '../helpers/fake-socket';
 
 type Step = ChangesPage | Error;
 
@@ -50,6 +49,24 @@ async function setup(script: Step[], opts: { autoRun?: boolean; webSocket?: WebS
     await engine.whenIdle();
   };
   return { engine, events, calls, tick };
+}
+
+/** Starts an engine over api on ring whose keyring refresh always returns refreshTo; refreshes() counts the refreshes. */
+async function startRefreshing(o: { api: ApiClient; clock: ManualClock; random: Random; ring: VaultKeyring; refreshTo: VaultKeyring; db: string }) {
+  const state = await LocalState.open(new IDBFactory(), o.db);
+  let refreshes = 0;
+  const events: EngineEvent[] = [];
+  const engine = new SyncEngine({
+    configDir: '.obsidian', api: o.api, state, adapter: new MemoryAdapter(false, o.clock), ring: o.ring, deviceName: 'd', clock: o.clock, random: o.random, webSocket: null,
+    backoff: { baseMs: 1000, maxMs: 60_000 },
+    refreshKeyring: async () => {
+      refreshes++;
+      return o.refreshTo;
+    },
+  });
+  engine.on((e) => events.push(e));
+  await engine.start();
+  return { state, engine, events, refreshes: () => refreshes };
 }
 
 const empty: ChangesPage = { versions: [], vaultSeq: 0, more: false };
@@ -113,26 +130,6 @@ describe('engine loop', () => {
     await engine.stop();
   });
 });
-
-/** A hub socket the test speaks for: open() accepts the connection, serverSends a frame. */
-class HubSocket implements WebSocketLike {
-  binaryType = 'blob';
-  readyState = 0;
-  onopen: ((ev: unknown) => void) | null = null;
-  onmessage: ((ev: { data: unknown }) => void) | null = null;
-  onclose: ((ev: unknown) => void) | null = null;
-  onerror: ((ev: unknown) => void) | null = null;
-  send(): void {}
-  close(): void {}
-  open(): void {
-    this.readyState = 1;
-    this.onopen?.({});
-  }
-  serverSends(frame: MessageInitShape<typeof ServerFrameSchema>['frame']): void {
-    const b = toBinary(ServerFrameSchema, create(ServerFrameSchema, { frame }));
-    this.onmessage?.({ data: b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) });
-  }
-}
 
 describe('a lost vault', () => {
   const lost = { type: 'notice', code: 'VAULT_LOST', persistent: true, message: 'the vault was deleted or this account no longer has access to it' };
@@ -238,25 +235,13 @@ describe('engine errors outside the plan table', () => {
       history: async () => [], // the engine looks up the vault's .obsyncignore before a first pull
       heads: async (): Promise<HeadsPage> => ({ heads: [{ fileId, versionId, seq: 1, deleted: true }], more: false }),
     } as unknown as ApiClient;
-    const state = await LocalState.open(new IDBFactory(), 'engine-epoch');
-    let refreshes = 0;
-    const events: EngineEvent[] = [];
-    const engine = new SyncEngine({
-      configDir: '.obsidian', api, state, adapter: new MemoryAdapter(false, clock), ring: ring1, deviceName: 'd', clock, random: r, webSocket: null,
-      backoff: { baseMs: 1000, maxMs: 60_000 },
-      refreshKeyring: async () => {
-        refreshes++;
-        return ring2;
-      },
-    });
-    engine.on((e) => events.push(e));
-    await engine.start();
+    const { state, engine, events, refreshes } = await startRefreshing({ api, clock, random: r, ring: ring1, refreshTo: ring2, db: 'engine-epoch' });
     clock.advance(0);
     await engine.whenIdle();
-    expect(refreshes).toBe(1);
+    expect(refreshes()).toBe(1);
     clock.advance(0); // the retry is scheduled at once, without backoff
     await engine.whenIdle();
-    expect(refreshes).toBe(1);
+    expect(refreshes()).toBe(1);
     expect(engine.status).toBe('synced');
     expect(await state.getFile(toHex(fileId))).toMatchObject({ versionId: toHex(versionId), deleted: true });
     expect(await state.allFailures()).toEqual([]);
@@ -292,22 +277,10 @@ describe('engine errors outside the plan table', () => {
       }),
       history: async (_v: string, fileId: Uint8Array): Promise<RemoteVersion[]> => [unreadable, fine].filter((v) => toHex(v.fileId) === toHex(fileId)),
     } as unknown as ApiClient;
-    const state = await LocalState.open(new IDBFactory(), 'engine-epoch-missing');
-    let refreshes = 0;
-    const events: EngineEvent[] = [];
-    const engine = new SyncEngine({
-      configDir: '.obsidian', api, state, adapter: new MemoryAdapter(false, clock), ring: ring1, deviceName: 'd', clock, random: r, webSocket: null,
-      backoff: { baseMs: 1000, maxMs: 60_000 },
-      refreshKeyring: async () => {
-        refreshes++;
-        return ring1; // the server has no epoch 2 key for this account
-      },
-    });
-    engine.on((e) => events.push(e));
-    await engine.start();
+    const { state, engine, events, refreshes } = await startRefreshing({ api, clock, random: r, ring: ring1, refreshTo: ring1, db: 'engine-epoch-missing' });
     clock.advance(0);
     await engine.whenIdle();
-    expect(refreshes).toBe(1);
+    expect(refreshes()).toBe(1);
     clock.advance(1000);
     await engine.whenIdle();
     expect(engine.status).toBe('synced');
@@ -320,7 +293,7 @@ describe('engine errors outside the plan table', () => {
     // without another refresh or a failed cycle.
     clock.advance(60_000);
     await engine.whenIdle();
-    expect(refreshes).toBe(1);
+    expect(refreshes()).toBe(1);
     expect(engine.status).toBe('synced');
     expect((await state.allFailures())[0]?.attempts).toBe(2);
     await engine.stop();

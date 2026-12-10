@@ -2,17 +2,14 @@
 // D4, D6): merged by key with the remote side winning, never into conflict
 // copies; a stale rewrite by Obsidian after a remote version arrived pushes
 // only what changed here; one restart notice per cycle.
-import { afterAll, beforeAll, describe, expect, inject, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { defaultSettingsSyncPolicy } from '../../src/vault/config-policy';
 import { makeClient, settle, type SimClient } from '../helpers/client';
 import { files, newUser } from '../helpers/fixture';
-import { startServer, type TestServer } from '../helpers/server';
+import { useTestServer, type TestServer } from '../helpers/server';
 
 let srv: TestServer;
-beforeAll(async () => {
-  srv = await startServer(inject('obsyncBin'));
-});
-afterAll(() => srv?.stop());
+useTestServer((s) => (srv = s));
 
 const APP = '.obsidian/app.json';
 const policy = defaultSettingsSyncPolicy(false);

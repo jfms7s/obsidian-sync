@@ -1,30 +1,23 @@
-import { afterAll, beforeAll, describe, expect, inject, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { fileIdFor } from '../../src/crypto/objects';
 import { keyringFromStored } from '../../src/services/vaults';
 import { equalBytes, toHex } from '../../src/util/bytes';
 import { ManualClock } from '../../src/util/clock';
 import { CONFLICT_COPY_PATTERN } from '../../src/util/path';
-import { makeClient, settle, type SimClient } from '../helpers/client';
+import { collideReadmeCases, makeClient, makePair, renameTodoCase, settle, type SimClient } from '../helpers/client';
 import { files, nameKeepingCollision, newUser, text } from '../helpers/fixture';
-import { startServer, type TestServer } from '../helpers/server';
+import { useTestServer, type TestServer } from '../helpers/server';
 
 let srv: TestServer;
-beforeAll(async () => {
-  srv = await startServer(inject('obsyncBin'));
-});
-afterAll(() => srv?.stop());
+useTestServer((s) => (srv = s));
 
+const bothInsensitive = () => makePair(srv, { caseInsensitiveA: true, caseInsensitiveB: true });
 const copies = (c: SimClient) => Object.keys(files(c.adapter)).filter((p) => CONFLICT_COPY_PATTERN.test(p));
 
 describe('names that differ only in letter case', () => {
   it('tells the user where the colliding file was saved', async () => {
-    const user = await newUser(srv);
-    const a = await makeClient(srv, user, { name: 'Laptop', vault: 'create' });
-    const b = await makeClient(srv, user, { name: 'Phone', vault: a.vaultId, caseInsensitive: true });
-    await b.adapter.write('readme.md', text('lower\n'));
-    await a.adapter.write('README.md', text('upper\n'));
-    await b.engine.runCycle();
-    await settle([a, b]);
+    const [a, b] = await makePair(srv, { caseInsensitiveB: true });
+    await collideReadmeCases(a, b);
     const notice = b.events.find((e) => e.type === 'notice' && e.code === 'CASE_COLLISION');
     expect(notice).toMatchObject({ persistent: false });
     const conflictPath = (notice as { conflictPath?: string }).conflictPath;
@@ -52,9 +45,7 @@ describe('names that differ only in letter case', () => {
   });
 
   it('keeps both names when a case-only rename meets an edit of the old name', async () => {
-    const user = await newUser(srv);
-    const a = await makeClient(srv, user, { name: 'Laptop', vault: 'create' });
-    const b = await makeClient(srv, user, { name: 'Phone', vault: a.vaultId, caseInsensitive: true });
+    const [a, b] = await makePair(srv, { caseInsensitiveB: true });
     await a.adapter.write('todo.md', text('- milk\n'));
     await settle([a, b]);
     await b.adapter.write('todo.md', text('- milk\n- eggs\n'));
@@ -81,13 +72,8 @@ describe('names that differ only in letter case', () => {
   });
 
   it('renames in place, without a copy, only while the file is unchanged here', async () => {
-    const user = await newUser(srv);
-    const a = await makeClient(srv, user, { name: 'Laptop', vault: 'create', caseInsensitive: true });
-    const b = await makeClient(srv, user, { name: 'Phone', vault: a.vaultId, caseInsensitive: true });
-    await a.adapter.write('todo.md', text('- milk\n'));
-    await settle([a, b]);
-    await a.adapter.rename('todo.md', 'TODO.md');
-    await settle([a, b]);
+    const [a, b] = await bothInsensitive();
+    await renameTodoCase(a, b);
     expect(files(b.adapter)).toEqual({ 'TODO.md': '- milk\n' });
     expect(b.events.some((e) => e.type === 'notice' && e.code === 'CASE_COLLISION')).toBe(false);
   });
@@ -100,9 +86,7 @@ describe('names that differ only in letter case', () => {
     // that shadowed version again. It must not read it as a rename of the
     // phone's note: that would overwrite the note with the laptop's text and
     // then delete the old name everywhere.
-    const user = await newUser(srv);
-    const a = await makeClient(srv, user, { name: 'Laptop', vault: 'create', caseInsensitive: true });
-    const b = await makeClient(srv, user, { name: 'Phone', vault: a.vaultId, caseInsensitive: true });
+    const [a, b] = await bothInsensitive();
     const keeps = await nameKeepingCollision(a, 'todo.md', 'TODO.md');
     const other = keeps === 'todo.md' ? 'TODO.md' : 'todo.md';
     await a.adapter.write(keeps, text('laptop draft\n'));
@@ -152,6 +136,40 @@ describe('names that differ only in letter case', () => {
     expect([...wonBy].sort()).toEqual(['laptop', 'phone']);
   });
 
+  /**
+   * Two case-insensitive devices. A note is written under the name that loses
+   * a case collision, and a backup is taken (after an edit of it, if edited);
+   * then it is deleted and the name that keeps the path gets a new note. The
+   * backup is not restored yet.
+   */
+  async function deletedAfterBackup(edited = false) {
+    const [a, b] = await bothInsensitive();
+    const keeps = await nameKeepingCollision(a, 'todo.md', 'TODO.md');
+    const old = keeps === 'todo.md' ? 'TODO.md' : 'todo.md';
+    await a.adapter.write(old, text('old note\n'));
+    await settle([a, b]);
+    const restored = (await a.state.filesByPath(old))[0]!.versionId;
+    const backup = await srv.snapshot();
+    if (edited) {
+      await a.adapter.write(old, text('edited note\n'));
+      await settle([a, b]);
+    }
+    await a.adapter.remove(old);
+    await settle([a, b]);
+    await b.adapter.write(keeps, text('new note\n'));
+    await settle([a, b]);
+    return { a, b, keeps, old, restored, backup };
+  }
+
+  /** After a restore: both devices agree, the new note holds the name and the old one is saved as the one copy. */
+  function expectOldSavedAsCopy(a: SimClient, b: SimClient, keeps: string): void {
+    const settled = files(a.adapter);
+    expect(files(b.adapter)).toEqual(settled);
+    expect(settled[keeps]).toBe('new note\n');
+    expect(copies(a)).toHaveLength(1);
+    expect(settled[copies(a)[0]!]).toBe('old note\n');
+  }
+
   it('deletes a file again when a server restore brings it back under a name a case variant holds (convergence seed 61952)', async () => {
     // A note is deleted after a backup, and a note whose name differs only
     // in letter case, and keeps the path in a collision, takes its place.
@@ -159,56 +177,23 @@ describe('names that differ only in letter case', () => {
     // case-insensitive device can hold it beside the other one: each saves
     // it as a copy. Its name must then be deleted again, not stay live on
     // the server where no device holds it.
-    const user = await newUser(srv);
-    const a = await makeClient(srv, user, { name: 'Laptop', vault: 'create', caseInsensitive: true });
-    const b = await makeClient(srv, user, { name: 'Phone', vault: a.vaultId, caseInsensitive: true });
-    const keeps = await nameKeepingCollision(a, 'todo.md', 'TODO.md');
-    const old = keeps === 'todo.md' ? 'TODO.md' : 'todo.md';
-    await a.adapter.write(old, text('old note\n'));
-    await settle([a, b]);
-    const backup = await srv.snapshot();
-    await a.adapter.remove(old);
-    await settle([a, b]);
-    await b.adapter.write(keeps, text('new note\n'));
-    await settle([a, b]);
+    const { a, b, keeps, old, backup } = await deletedAfterBackup();
     await srv.restore(backup);
     await settle([a, b]);
-    const settled = files(a.adapter);
-    expect(files(b.adapter)).toEqual(settled);
-    expect(settled[keeps]).toBe('new note\n');
-    expect(copies(a)).toHaveLength(1);
-    expect(settled[copies(a)[0]!]).toBe('old note\n');
+    expectOldSavedAsCopy(a, b, keeps);
     // The server agrees: the old name is not a live file that no device holds.
-    const oldId = await fileIdFor(a.ring.namingKey, old);
-    const head = (await a.api.heads(a.vaultId, null)).heads.find((h) => equalBytes(h.fileId, oldId));
-    expect(head?.deleted).toBe(true);
+    expect((await headOf(a, old))?.deleted).toBe(true);
   });
 
   it('deletes a restored file again after each of several restores of the same backup', async () => {
     // Deleting it again builds on the restored version, so that deletion
     // records the same version as removed, and the next restore of the
     // backup is caught as well.
-    const user = await newUser(srv);
-    const a = await makeClient(srv, user, { name: 'Laptop', vault: 'create', caseInsensitive: true });
-    const b = await makeClient(srv, user, { name: 'Phone', vault: a.vaultId, caseInsensitive: true });
-    const keeps = await nameKeepingCollision(a, 'todo.md', 'TODO.md');
-    const old = keeps === 'todo.md' ? 'TODO.md' : 'todo.md';
-    await a.adapter.write(old, text('old note\n'));
-    await settle([a, b]);
-    const restored = (await a.state.filesByPath(old))[0]!.versionId;
-    const backup = await srv.snapshot();
-    await a.adapter.remove(old);
-    await settle([a, b]);
-    await b.adapter.write(keeps, text('new note\n'));
-    await settle([a, b]);
+    const { a, b, keeps, old, restored, backup } = await deletedAfterBackup();
     for (let round = 0; round < 2; round++) {
       await srv.restore(backup);
       await settle([a, b]);
-      const settled = files(a.adapter);
-      expect(files(b.adapter)).toEqual(settled);
-      expect(settled[keeps]).toBe('new note\n');
-      expect(copies(a)).toHaveLength(1);
-      expect(settled[copies(a)[0]!]).toBe('old note\n');
+      expectOldSavedAsCopy(a, b, keeps);
       expect((await headOf(a, old))?.deleted).toBe(true);
       for (const d of [a, b]) expect((await d.state.filesByPath(old))[0]).toMatchObject({ deleted: true, deletedVersionId: restored });
     }
@@ -218,27 +203,10 @@ describe('names that differ only in letter case', () => {
     // The restored version is older than the one the deletion removed, so
     // the devices cannot tell it from a file nobody deleted: they keep it
     // beside the name's holder, as before, and the server keeps it live.
-    const user = await newUser(srv);
-    const a = await makeClient(srv, user, { name: 'Laptop', vault: 'create', caseInsensitive: true });
-    const b = await makeClient(srv, user, { name: 'Phone', vault: a.vaultId, caseInsensitive: true });
-    const keeps = await nameKeepingCollision(a, 'todo.md', 'TODO.md');
-    const old = keeps === 'todo.md' ? 'TODO.md' : 'todo.md';
-    await a.adapter.write(old, text('old note\n'));
-    await settle([a, b]);
-    const backup = await srv.snapshot();
-    await a.adapter.write(old, text('edited note\n'));
-    await settle([a, b]);
-    await a.adapter.remove(old);
-    await settle([a, b]);
-    await b.adapter.write(keeps, text('new note\n'));
-    await settle([a, b]);
+    const { a, b, keeps, old, backup } = await deletedAfterBackup(true);
     await srv.restore(backup);
     await settle([a, b]);
-    const settled = files(a.adapter);
-    expect(files(b.adapter)).toEqual(settled);
-    expect(settled[keeps]).toBe('new note\n');
-    expect(copies(a)).toHaveLength(1);
-    expect(settled[copies(a)[0]!]).toBe('old note\n');
+    expectOldSavedAsCopy(a, b, keeps);
     for (const d of [a, b]) expect((await d.state.filesByPath(old))[0]).toMatchObject({ shadowed: true, shadowedBy: 'case' });
     expect((await headOf(a, old))?.deleted).toBe(false);
   });

@@ -1,38 +1,10 @@
-import { create, fromBinary, toBinary, type MessageInitShape } from '@bufbuild/protobuf';
 import { describe, expect, it } from 'vitest';
 import { RateGate } from '../../src/api/gate';
-import { HubClient, type HubHandlers, type WebSocketLike } from '../../src/api/hub';
-import { ClientFrameSchema, ErrorCode, ServerFrameSchema } from '../../src/gen/obsync/v1/obsync_pb';
+import { HubClient, type HubHandlers } from '../../src/api/hub';
+import { ErrorCode } from '../../src/gen/obsync/v1/obsync_pb';
 import { ManualClock } from '../../src/util/clock';
 import { seededRandom } from '../../src/util/random';
-
-class FakeSocket implements WebSocketLike {
-  binaryType = 'blob';
-  readyState = 0;
-  onopen: ((ev: unknown) => void) | null = null;
-  onmessage: ((ev: { data: unknown }) => void) | null = null;
-  onclose: ((ev: unknown) => void) | null = null;
-  onerror: ((ev: unknown) => void) | null = null;
-  sent: Array<MessageInitShape<typeof ClientFrameSchema>['frame']> = [];
-  closed = false;
-  send(data: Uint8Array): void {
-    this.sent.push(fromBinary(ClientFrameSchema, data).frame);
-  }
-  close(): void {
-    this.closed = true;
-  }
-  open(): void {
-    this.readyState = 1;
-    this.onopen?.({});
-  }
-  serverSends(frame: MessageInitShape<typeof ServerFrameSchema>['frame']): void {
-    const b = toBinary(ServerFrameSchema, create(ServerFrameSchema, { frame }));
-    this.onmessage?.({ data: b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) });
-  }
-  serverCloses(): void {
-    this.onclose?.({});
-  }
-}
+import { FakeSocket } from '../helpers/fake-socket';
 
 function setup(withGate = false) {
   const clock = new ManualClock(0);
@@ -54,6 +26,13 @@ function setup(withGate = false) {
   return { clock, sockets, calls, hub, gate };
 }
 
+/** Starts the hub and plays the server's side of the first connection up to AuthOk. */
+function authenticate(hub: HubClient, sockets: FakeSocket[]): void {
+  hub.start();
+  sockets[0]!.open();
+  sockets[0]!.serverSends({ case: 'authOk', value: {} });
+}
+
 describe('HubClient', () => {
   it('authenticates first, subscribes after AuthOk, and forwards increasing seqs', () => {
     const { sockets, calls, hub } = setup();
@@ -72,9 +51,7 @@ describe('HubClient', () => {
 
   it('pings every 30 s and reconnects when no answer comes', () => {
     const { clock, sockets, calls, hub } = setup();
-    hub.start();
-    sockets[0]!.open();
-    sockets[0]!.serverSends({ case: 'authOk', value: {} });
+    authenticate(hub, sockets);
     clock.advance(30_000);
     expect(sockets[0]!.sent.at(-1)).toEqual({ case: 'ping', value: expect.objectContaining({ nonce: 1n }) });
     sockets[0]!.serverSends({ case: 'pong', value: { nonce: 1n } });
@@ -89,9 +66,7 @@ describe('HubClient', () => {
 
   it('detects a dead connection after a Ping answered only by a Notify', () => {
     const { clock, sockets, calls, hub } = setup();
-    hub.start();
-    sockets[0]!.open();
-    sockets[0]!.serverSends({ case: 'authOk', value: {} });
+    authenticate(hub, sockets);
     clock.advance(30_000); // ping 1
     sockets[0]!.serverSends({ case: 'notify', value: { vaultId: 'v1', seq: 1n } });
     clock.advance(60_000); // silence: no pong, no further frames
@@ -103,9 +78,7 @@ describe('HubClient', () => {
 
   it('detaches the old socket when the pong times out, so its late close is ignored', () => {
     const { clock, sockets, calls, hub } = setup();
-    hub.start();
-    sockets[0]!.open();
-    sockets[0]!.serverSends({ case: 'authOk', value: {} });
+    authenticate(hub, sockets);
     clock.advance(45_000);
     expect(sockets[0]!.onclose).toBeNull();
     expect(sockets[0]!.onmessage).toBeNull();
@@ -125,9 +98,7 @@ describe('HubClient', () => {
 
   it('ignores a notify whose seq a number cannot hold exactly', () => {
     const { sockets, calls, hub } = setup();
-    hub.start();
-    sockets[0]!.open();
-    sockets[0]!.serverSends({ case: 'authOk', value: {} });
+    authenticate(hub, sockets);
     sockets[0]!.serverSends({ case: 'notify', value: { vaultId: 'v1', seq: 2n ** 53n + 1n } });
     expect(calls).toEqual(['connected']);
   });
@@ -153,9 +124,7 @@ describe('HubClient', () => {
 
   it('stops for good on DEVICE_REVOKED', () => {
     const { clock, sockets, calls, hub } = setup();
-    hub.start();
-    sockets[0]!.open();
-    sockets[0]!.serverSends({ case: 'authOk', value: {} });
+    authenticate(hub, sockets);
     sockets[0]!.serverSends({ case: 'error', value: { code: ErrorCode.DEVICE_REVOKED, message: 'revoked' } });
     sockets[0]!.serverCloses();
     clock.advance(600_000);
@@ -165,9 +134,7 @@ describe('HubClient', () => {
 
   it('reports a lost vault and keeps the socket open', () => {
     const { sockets, calls, hub } = setup();
-    hub.start();
-    sockets[0]!.open();
-    sockets[0]!.serverSends({ case: 'authOk', value: {} });
+    authenticate(hub, sockets);
     sockets[0]!.serverSends({ case: 'error', value: { code: ErrorCode.VAULT_NOT_FOUND, message: 'vault not found' } });
     expect(calls).toEqual(['connected', 'vault lost']);
     expect(sockets[0]!.closed).toBe(false);
@@ -175,9 +142,7 @@ describe('HubClient', () => {
 
   it('reports a lost vault from a 0.1.x server, which sends NOT_FOUND', () => {
     const { sockets, calls, hub } = setup();
-    hub.start();
-    sockets[0]!.open();
-    sockets[0]!.serverSends({ case: 'authOk', value: {} });
+    authenticate(hub, sockets);
     sockets[0]!.serverSends({ case: 'error', value: { code: ErrorCode.NOT_FOUND, message: 'vault not found' } });
     expect(calls).toEqual(['connected', 'vault lost']);
   });

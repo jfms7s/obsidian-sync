@@ -1,20 +1,16 @@
 // openSyncSession: what plan 3's onload calls to get an engine, or the setup step still missing.
 import { IDBFactory } from 'fake-indexeddb';
-import { afterAll, beforeAll, expect, inject, it } from 'vitest';
+import { expect, it } from 'vitest';
 import { apiFor, login, setupKeys } from '../../src/services/account';
 import { openSyncSession } from '../../src/services/session';
 import { createVault } from '../../src/services/vaults';
 import { LocalState } from '../../src/state/store';
 import { seededRandom } from '../../src/util/random';
 import { MemoryAdapter } from '../../src/vault/memory';
-import { startServer, type TestServer } from '../helpers/server';
+import { useTestServer, type TestServer } from '../helpers/server';
 
 let srv: TestServer;
-beforeAll(async () => {
-  srv = await startServer(inject('obsyncBin'));
-  await srv.createUser('sam', 'sam-password');
-});
-afterAll(() => srv?.stop());
+useTestServer((s) => (srv = s), { setup: async (s) => s.createUser('sam', 'sam-password') });
 
 it('reports the missing step, then starts an engine that syncs', async () => {
   const state = await LocalState.open(new IDBFactory(), 'session');
