@@ -1,5 +1,5 @@
 // What the user is told about engine events (the engine's messages are for logs; these are for people).
-import type { EngineEvent } from '../sync/events';
+import type { EngineEvent, NoticeCode } from '../sync/events';
 
 interface NoticeView {
   message: string;
@@ -15,49 +15,39 @@ export function noticeFor(e: EngineEvent): NoticeView | null {
     return { message: `Obsync: conflicting changes in ${e.path}. Your version was kept and the other one saved as ${e.conflictPath}`, timeoutMs: TIMEOUT_MS * 2 };
   }
   if (e.type !== 'notice') return null;
-  const shown = (message: string): NoticeView => ({ message: `Obsync: ${message}`, timeoutMs: e.persistent ? 0 : TIMEOUT_MS });
-  switch (e.code) {
-    case 'QUOTA_EXCEEDED':
-      return shown('the storage quota is used up. Changes stay on this device until space is freed.');
-    case 'DEVICE_REVOKED':
-    case 'UNAUTHORIZED':
-      return shown('this device was signed out. Sign in again in the plugin settings to keep syncing.');
-    case 'VAULT_LOST':
-      return shown('the vault was deleted or you no longer have access to it. Syncing has stopped.');
-    case 'CASE_COLLISION':
-      return shown(e.conflictPath ? movedTo(e.path, e.conflictPath) : `${file(e.path)} is not synced from this device: the server has a file that differs from it only in letter case.`);
-    case 'PATH_COLLISION':
-      return shown(e.conflictPath ? movedTo(e.path, e.conflictPath) : `${file(e.path)} is not synced from this device: the server's file of this name was saved beside a folder that held the name here.`);
-    case 'TOO_LARGE':
-      return shown(tooLarge(e.path, e.reason, e.size, e.limit, e.conflictPath));
-    case 'DECRYPT_FAILED':
-      return shown(`a version of ${file(e.path)} from the server could not be decrypted, so it was skipped. It is tried again later.`);
-    case 'SERVER_ROLLBACK':
-      return shown('the server was restored from a backup. Every file is being compared with it again.');
-    case 'COMMIT_REJECTED':
-      return shown(`the server refused ${file(e.path)}${e.reason ? ` (${e.reason})` : ''}; it is not synced until it changes.`);
-    case 'INVALID_PATH':
-      return shown(`${file(e.path)} cannot be synced${e.reason ? ` (${e.reason})` : ''}: rename it to sync it.`);
-    case 'CONTENT_MISSING':
-      return shown(`the server is missing part of ${file(e.path)}, so that version was skipped.`);
-    case 'DELETIONS_HELD':
-      return shown(`${e.count ?? 'some'} files deleted on this device are on hold: they stay on your other devices until you choose, in the Obsync settings, to delete them everywhere or restore them here.`);
-    case 'IGNORE_LINES_SKIPPED':
-      return shown(`${e.count ?? 'some'} ${e.count === 1 ? 'line' : 'lines'} of ${file(e.path)} use unsupported syntax and were skipped. See the Obsync settings.`);
-    case 'SETTINGS_APPLIED':
-      return shown(`Obsidian settings from ${e.devices && e.devices.length > 0 ? e.devices.join(', ') : 'another device'} were applied. Restart Obsidian to use them.`);
-    case 'SETTINGS_REPLACED':
-      return shown(`${file(e.path)} could not be merged with the version from another device, so that version replaced it. An earlier version is in its history.`);
-    case 'FILE_FAILED':
-      return shown(`${file(e.path)} could not be synced just now. It is tried again later; the rest keeps syncing.`);
-    default: {
-      const unhandled: never = e.code;
-      return shown(`something needs attention (${String(unhandled)}).`);
-    }
-  }
+  // Typed as a full Record so a new NoticeCode fails to compile until it has words; a code from elsewhere still gets the fallback.
+  const words = NOTICE_TEXT[e.code] as ((n: NoticeEvent) => string) | undefined;
+  const message = words ? words(e) : `something needs attention (${String(e.code)}).`;
+  return { message: `Obsync: ${message}`, timeoutMs: e.persistent ? 0 : TIMEOUT_MS };
 }
 
+type NoticeEvent = Extract<EngineEvent, { type: 'notice' }>;
+
 const file = (path: string | undefined): string => path ?? 'a file';
+
+const signedOut = (): string => 'this device was signed out. Sign in again in the plugin settings to keep syncing.';
+
+const withReason = (reason: string | undefined): string => (reason ? ` (${reason})` : '');
+
+const NOTICE_TEXT: Record<NoticeCode, (e: NoticeEvent) => string> = {
+  QUOTA_EXCEEDED: () => 'the storage quota is used up. Changes stay on this device until space is freed.',
+  DEVICE_REVOKED: signedOut,
+  UNAUTHORIZED: signedOut,
+  VAULT_LOST: () => 'the vault was deleted or you no longer have access to it. Syncing has stopped.',
+  CASE_COLLISION: (e) => (e.conflictPath ? movedTo(e.path, e.conflictPath) : `${file(e.path)} is not synced from this device: the server has a file that differs from it only in letter case.`),
+  PATH_COLLISION: (e) => (e.conflictPath ? movedTo(e.path, e.conflictPath) : `${file(e.path)} is not synced from this device: the server's file of this name was saved beside a folder that held the name here.`),
+  TOO_LARGE: (e) => tooLarge(e.path, e.reason, e.size, e.limit, e.conflictPath),
+  DECRYPT_FAILED: (e) => `a version of ${file(e.path)} from the server could not be decrypted, so it was skipped. It is tried again later.`,
+  SERVER_ROLLBACK: () => 'the server was restored from a backup. Every file is being compared with it again.',
+  COMMIT_REJECTED: (e) => `the server refused ${file(e.path)}${withReason(e.reason)}; it is not synced until it changes.`,
+  INVALID_PATH: (e) => `${file(e.path)} cannot be synced${withReason(e.reason)}: rename it to sync it.`,
+  CONTENT_MISSING: (e) => `the server is missing part of ${file(e.path)}, so that version was skipped.`,
+  DELETIONS_HELD: (e) => `${e.count ?? 'some'} files deleted on this device are on hold: they stay on your other devices until you choose, in the Obsync settings, to delete them everywhere or restore them here.`,
+  IGNORE_LINES_SKIPPED: (e) => `${e.count ?? 'some'} ${e.count === 1 ? 'line' : 'lines'} of ${file(e.path)} use unsupported syntax and were skipped. See the Obsync settings.`,
+  SETTINGS_APPLIED: (e) => `Obsidian settings from ${e.devices && e.devices.length > 0 ? e.devices.join(', ') : 'another device'} were applied. Restart Obsidian to use them.`,
+  SETTINGS_REPLACED: (e) => `${file(e.path)} could not be merged with the version from another device, so that version replaced it. An earlier version is in its history.`,
+  FILE_FAILED: (e) => `${file(e.path)} could not be synced just now. It is tried again later; the rest keeps syncing.`,
+};
 
 function movedTo(path: string | undefined, copy: string): string {
   return `${file(path)} could not keep its name here, so it was saved as ${copy}.`;

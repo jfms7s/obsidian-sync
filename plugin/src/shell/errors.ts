@@ -14,37 +14,37 @@ interface UserError {
   kind: 'retry' | 'login' | 'fix-input' | 'none';
 }
 
-function apiMessage(err: ApiError): UserError {
-  switch (err.code) {
-    case ErrorCode.UNAUTHORIZED:
-      return { kind: 'login', message: 'The server did not accept this device or those credentials. Sign in again.' };
-    case ErrorCode.DEVICE_REVOKED:
-      return { kind: 'login', message: 'This device was removed from your account. Sign in again.' };
-    case ErrorCode.WRONG_PASSWORD:
-      // Two-step sign-in answers a missing, wrong or used code with this code too; its message names the code.
-      if (/\bcode\b/i.test(err.message)) {
-        return { kind: 'fix-input', message: 'The code is wrong or was used already. Enter the code your authenticator app shows now, or a recovery code.' };
-      }
-      return { kind: 'fix-input', message: 'The account password is wrong.' };
-    case ErrorCode.SECOND_FACTOR_REQUIRED:
-      return { kind: 'fix-input', message: 'Enter the code from your authenticator app, or a recovery code.' };
-    case ErrorCode.QUOTA_EXCEEDED:
-      return { kind: 'none', message: 'The storage quota is used up. Free some space or ask the server\'s administrator.' };
-    case ErrorCode.RATE_LIMITED: {
-      const s = Math.max(1, Math.ceil((err.retryAfterMs ?? 0) / 1000));
-      return { kind: 'retry', message: `Too many requests. Try again in ${s} seconds.` };
-    }
-    case ErrorCode.TOO_LARGE:
-      return { kind: 'none', message: 'The file is too large for the server.' };
-    case ErrorCode.STALE_EPOCH:
-      return { kind: 'retry', message: 'The vault key changed. Try again.' };
-    case ErrorCode.INVALID:
-      return { kind: 'fix-input', message: `The server refused this: ${err.message}` };
-    default:
-      return err.status >= 500 || err.code === ErrorCode.INTERNAL
-        ? { kind: 'retry', message: 'The server had a problem. Try again later.' }
-        : { kind: 'none', message: `The server answered: ${err.message}` };
+function wrongPassword(err: ApiError): UserError {
+  // Two-step sign-in answers a missing, wrong or used code with this code too; its message names the code.
+  if (/\bcode\b/i.test(err.message)) {
+    return { kind: 'fix-input', message: 'The code is wrong or was used already. Enter the code your authenticator app shows now, or a recovery code.' };
   }
+  return { kind: 'fix-input', message: 'The account password is wrong.' };
+}
+
+function rateLimited(err: ApiError): UserError {
+  const s = Math.max(1, Math.ceil((err.retryAfterMs ?? 0) / 1000));
+  return { kind: 'retry', message: `Too many requests. Try again in ${s} seconds.` };
+}
+
+const API_MESSAGES: Partial<Record<ErrorCode, (err: ApiError) => UserError>> = {
+  [ErrorCode.UNAUTHORIZED]: () => ({ kind: 'login', message: 'The server did not accept this device or those credentials. Sign in again.' }),
+  [ErrorCode.DEVICE_REVOKED]: () => ({ kind: 'login', message: 'This device was removed from your account. Sign in again.' }),
+  [ErrorCode.WRONG_PASSWORD]: wrongPassword,
+  [ErrorCode.SECOND_FACTOR_REQUIRED]: () => ({ kind: 'fix-input', message: 'Enter the code from your authenticator app, or a recovery code.' }),
+  [ErrorCode.QUOTA_EXCEEDED]: () => ({ kind: 'none', message: 'The storage quota is used up. Free some space or ask the server\'s administrator.' }),
+  [ErrorCode.RATE_LIMITED]: rateLimited,
+  [ErrorCode.TOO_LARGE]: () => ({ kind: 'none', message: 'The file is too large for the server.' }),
+  [ErrorCode.STALE_EPOCH]: () => ({ kind: 'retry', message: 'The vault key changed. Try again.' }),
+  [ErrorCode.INVALID]: (err) => ({ kind: 'fix-input', message: `The server refused this: ${err.message}` }),
+};
+
+function apiMessage(err: ApiError): UserError {
+  const known = API_MESSAGES[err.code];
+  if (known) return known(err);
+  return err.status >= 500 || err.code === ErrorCode.INTERNAL
+    ? { kind: 'retry', message: 'The server had a problem. Try again later.' }
+    : { kind: 'none', message: `The server answered: ${err.message}` };
 }
 
 /** message as a sentence: capitalised, ending with a full stop; fallback when it is empty. */
