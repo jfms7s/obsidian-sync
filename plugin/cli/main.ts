@@ -412,47 +412,69 @@ async function logout(dir: string, io: Io, log: Logger): Promise<number> {
   return EXIT_OK;
 }
 
+type StatusLine = (key: string, value: string) => void;
+type CliState = PersistentState['state'];
+type DaemonFile = Awaited<ReturnType<typeof readStatus>>;
+
 async function status(dir: string, io: Io): Promise<number> {
   const ps = await PersistentState.open(dir);
   try {
     const st = ps.state;
     const session = await st.getSession();
-    const line = (k: string, v: string) => io.out(`${`${k}:`.padEnd(9)} ${v}\n`);
+    const line: StatusLine = (k, v) => io.out((k + ':').padEnd(9) + ' ' + v + '\n');
     line('state', dir);
     if (!session) {
       line('account', 'not logged in (obsync-cli login)');
       return EXIT_NEEDS_SETUP;
     }
-    line('server', session.serverUrl);
-    line('account', `${session.username}, device "${session.deviceName}"`);
-    const keys = await account.loadUserKeys(st, session.userId);
-    line('keys', keys ? 'unlocked' : 'locked (obsync-cli unlock)');
-    const vault = await st.getVault();
-    line('vault', vault && vault.userId === session.userId ? `${vault.name} (${vault.vaultId})` : 'none chosen (obsync-cli vaults)');
-    const folder = await st.getSetting<string | null>(VAULT_DIR_SETTING, null);
-    line('folder', folder ?? 'none yet (obsync-cli sync --vault-dir DIR --init)');
-    const only = await st.getSetting<string[] | null>(ONLY_SETTING, null);
-    if (only) line('only', only.join(', '));
-    const pid = await lockHolder(dir);
-    const d = await readStatus(dir);
-    if (pid !== null && d?.pid === pid) {
-      const paused = d.paused ? `, paused since ${new Date(d.paused.since).toISOString()}: ${d.paused.reason}` : '';
-      line('daemon', `running (pid ${pid}), ${d.status}${d.detail ? ` (${d.detail})` : ''}${paused}`);
-    } else {
-      line('daemon', pid !== null ? `pid ${pid} holds the state` : 'not running');
-    }
-    if (d?.lastSynced) line('synced', new Date(d.lastSynced).toISOString());
-    // The numbers below are from the last saved state (the daemon saves after each cycle).
-    const dirty = (await st.dirtyEntries()).length;
-    const pending = (await st.allPending()).length;
-    const failures = await st.allFailures();
-    line('waiting', `${dirty} changed here, ${pending} commits unconfirmed, ${failures.length} failed files`);
-    for (const f of failures.slice(0, 10)) io.out(`  ${f.key}: ${f.message}\n`);
-    const held = await deletions.heldDeletions(st);
-    if (held.length > 0) line('held', `${held.length} deletions on hold (obsync-cli deletions)`);
-    for (const n of d?.notices.slice(-5) ?? []) io.out(`  ${new Date(n.at).toISOString()} ${n.code}: ${n.message}${n.path ? ` (${n.path})` : ''}\n`);
-    return keys && vault ? EXIT_OK : EXIT_NEEDS_SETUP;
+    const ready = await setupLines(st, session, line);
+    const d = await daemonLines(dir, line);
+    await queueLines(st, io, line);
+    for (const n of d?.notices.slice(-5) ?? []) io.out('  ' + new Date(n.at).toISOString() + ' ' + n.code + ': ' + n.message + (n.path ? ' (' + n.path + ')' : '') + '\n');
+    return ready ? EXIT_OK : EXIT_NEEDS_SETUP;
   } finally {
     await ps.close();
   }
+}
+
+/** The server, account, keys, vault, folder and --only lines; whether keys and vault are ready. */
+async function setupLines(st: CliState, session: NonNullable<Awaited<ReturnType<CliState['getSession']>>>, line: StatusLine): Promise<boolean> {
+  line('server', session.serverUrl);
+  line('account', `${session.username}, device "${session.deviceName}"`);
+  const keys = await account.loadUserKeys(st, session.userId);
+  line('keys', keys ? 'unlocked' : 'locked (obsync-cli unlock)');
+  const vault = await st.getVault();
+  line('vault', vault && vault.userId === session.userId ? `${vault.name} (${vault.vaultId})` : 'none chosen (obsync-cli vaults)');
+  const folder = await st.getSetting<string | null>(VAULT_DIR_SETTING, null);
+  line('folder', folder ?? 'none yet (obsync-cli sync --vault-dir DIR --init)');
+  const only = await st.getSetting<string[] | null>(ONLY_SETTING, null);
+  if (only) line('only', only.join(', '));
+  return Boolean(keys && vault);
+}
+
+/** The daemon and last-synced lines, from the lock holder and the status file it writes. */
+async function daemonLines(dir: string, line: StatusLine): Promise<DaemonFile> {
+  const pid = await lockHolder(dir);
+  const d = await readStatus(dir);
+  if (pid !== null && d?.pid === pid) {
+    const paused = d.paused ? `, paused since ${new Date(d.paused.since).toISOString()}: ${d.paused.reason}` : '';
+    const detail = d.detail ? ' (' + d.detail + ')' : '';
+    line('daemon', `running (pid ${pid}), ${d.status}${detail}${paused}`);
+  } else {
+    line('daemon', pid !== null ? `pid ${pid} holds the state` : 'not running');
+  }
+  if (d?.lastSynced) line('synced', new Date(d.lastSynced).toISOString());
+  return d;
+}
+
+/** What waits: changes, unconfirmed commits, failures and held deletions, from the last saved state. */
+async function queueLines(st: CliState, io: Io, line: StatusLine): Promise<void> {
+  // The numbers below are from the last saved state (the daemon saves after each cycle).
+  const dirty = (await st.dirtyEntries()).length;
+  const pending = (await st.allPending()).length;
+  const failures = await st.allFailures();
+  line('waiting', `${dirty} changed here, ${pending} commits unconfirmed, ${failures.length} failed files`);
+  for (const f of failures.slice(0, 10)) io.out(`  ${f.key}: ${f.message}\n`);
+  const held = await deletions.heldDeletions(st);
+  if (held.length > 0) line('held', `${held.length} deletions on hold (obsync-cli deletions)`);
 }

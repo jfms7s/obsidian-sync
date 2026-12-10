@@ -89,7 +89,8 @@ const onlySummary = (only: string[] | null): string => (only ? `, only ${only.le
 
 /** The first sync of a state (--init): records the folder and the --only list, and returns the list. */
 async function bindFirstFolder(o: SyncOptions, dir: string, folder: string, hidePaths: boolean): Promise<string[] | null> {
-  if (!o.init) throw new CliError(`this state has not synced a folder yet: check that ${hidePaths ? '--vault-dir names' : `${dir} is`} the vault folder, then run the first sync with --init`, EXIT_NEEDS_SETUP);
+  const which = hidePaths ? '--vault-dir names' : dir + ' is';
+  if (!o.init) throw new CliError(`this state has not synced a folder yet: check that ${which} the vault folder, then run the first sync with --init`, EXIT_NEEDS_SETUP);
   // The state's records are of every folder: a list now would leave them with no file on disk.
   if (o.only !== null && (await o.ps.state.allFiles()).length > 0) {
     throw new CliError('this state has synced every folder before: use --name for a new state to sync only some folders', EXIT_NEEDS_SETUP);
@@ -166,7 +167,7 @@ async function obsidianHeartbeat(vaultDir: string, configDir: string, now = Date
   return null;
 }
 
-const pausedReason = (hb: Heartbeat) => `Obsidian is syncing this folder${hb.device ? ` (device "${hb.device}")` : ''}`;
+const pausedReason = (hb: Heartbeat) => 'Obsidian is syncing this folder' + (hb.device ? ' (device "' + hb.device + '")' : '');
 
 export async function runSync(o: SyncOptions): Promise<number> {
   await checkSetup(o.ps);
