@@ -274,32 +274,51 @@ func (a *App) ServeWithMetrics(ctx context.Context, ln, metricsLn net.Listener) 
 
 	errCh := make(chan error, 2)
 	go func() { errCh <- srv.Serve(ln) }()
-	var metricsSrv *http.Server
-	if metricsLn != nil {
-		metricsSrv = &http.Server{
-			Handler:           a.metricsHandler(),
-			ReadHeaderTimeout: readHeaderTimeout,
-			IdleTimeout:       idleTimeout,
-			// A CPU profile or trace runs until its request context ends;
-			// srv.Shutdown cancels baseCtx first, so one in flight stops
-			// at once instead of holding this server's Shutdown.
-			BaseContext: func(net.Listener) context.Context { return baseCtx },
-			ErrorLog:    slog.NewLogLogger(a.log.Handler(), slog.LevelWarn),
-		}
-		go func() {
-			if err := metricsSrv.Serve(metricsLn); !errors.Is(err, http.ErrServerClosed) {
-				errCh <- fmt.Errorf("metrics: %w", err)
-			}
-		}()
+	metricsSrv := a.startMetricsServer(baseCtx, metricsLn, errCh)
+	serveErr := waitForServeEnd(ctx, errCh)
+	return errors.Join(serveErr, a.shutdown(srv, metricsSrv))
+}
+
+// startMetricsServer serves the metrics handler on ln (nil: nothing started,
+// nil returned). Its failure is sent to errCh.
+func (a *App) startMetricsServer(baseCtx context.Context, ln net.Listener, errCh chan<- error) *http.Server {
+	if ln == nil {
+		return nil
 	}
-	var serveErr error
+	metricsSrv := &http.Server{
+		Handler:           a.metricsHandler(),
+		ReadHeaderTimeout: readHeaderTimeout,
+		IdleTimeout:       idleTimeout,
+		// A CPU profile or trace runs until its request context ends;
+		// srv.Shutdown cancels baseCtx first, so one in flight stops
+		// at once instead of holding this server's Shutdown.
+		BaseContext: func(net.Listener) context.Context { return baseCtx },
+		ErrorLog:    slog.NewLogLogger(a.log.Handler(), slog.LevelWarn),
+	}
+	go func() {
+		if err := metricsSrv.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
+			errCh <- fmt.Errorf("metrics: %w", err)
+		}
+	}()
+	return metricsSrv
+}
+
+// waitForServeEnd blocks until a server fails or ctx ends; only a failure is
+// an error.
+func waitForServeEnd(ctx context.Context, errCh <-chan error) error {
 	select {
 	case err := <-errCh:
 		if !errors.Is(err, http.ErrServerClosed) {
-			serveErr = fmt.Errorf("serve: %w", err)
+			return fmt.Errorf("serve: %w", err)
 		}
 	case <-ctx.Done():
 	}
+	return nil
+}
+
+// shutdown stops the servers (metricsSrv may be nil) and waits, bounded, for
+// the WebSocket hub.
+func (a *App) shutdown(srv, metricsSrv *http.Server) error {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 	err := srv.Shutdown(shutdownCtx)
@@ -318,5 +337,5 @@ func (a *App) ServeWithMetrics(ctx context.Context, ln, metricsLn net.Listener) 
 	if err != nil {
 		err = fmt.Errorf("shutdown: %w", err)
 	}
-	return errors.Join(serveErr, err)
+	return err
 }
