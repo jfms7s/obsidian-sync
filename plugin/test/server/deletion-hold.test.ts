@@ -3,8 +3,8 @@
 // until the user deletes them everywhere or restores them here.
 import { describe, expect, it } from 'vitest';
 import { heldDeletions, releaseHeldDeletions, restoreHeldDeletions } from '../../src/sync/deletion-hold';
-import { makeClient, settle, type SimClient } from '../helpers/client';
-import { files, newUser, text } from '../helpers/fixture';
+import { makeDuo, settle, type SimClient } from '../helpers/client';
+import { files, text } from '../helpers/fixture';
 import { useTestServer, type TestServer } from '../helpers/server';
 
 let srv: TestServer;
@@ -14,9 +14,7 @@ const name = (i: number) => `notes/n${String(i).padStart(3, '0')}.md`;
 
 /** A and B with n synced notes. */
 async function syncedPair(n: number): Promise<{ a: SimClient; b: SimClient }> {
-  const user = await newUser(srv);
-  const a = await makeClient(srv, user, { name: 'A', vault: 'create' });
-  const b = await makeClient(srv, user, { name: 'B', vault: a.vaultId });
+  const { a, b } = await makeDuo(srv);
   for (let i = 0; i < n; i++) await a.adapter.write(name(i), text(`note ${i}\n`));
   await settle([a, b]);
   expect(Object.keys(files(b.adapter))).toHaveLength(n);

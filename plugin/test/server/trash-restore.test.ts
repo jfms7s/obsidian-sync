@@ -1,28 +1,16 @@
 // Restoring many deleted files at once from the trash view (HistoryController.restoreMany), against the real server.
 import { describe, expect, it } from 'vitest';
-import { createEngineLock } from '../../src/shell/engine-lock';
-import { ShellController } from '../../src/shell/controller';
 import { groupTrash } from '../../src/shell/history-controller';
-import { makeClient, settle } from '../helpers/client';
-import { files, newDevice, newUser, text, type Device } from '../helpers/fixture';
+import { settle } from '../helpers/client';
+import { files, text } from '../helpers/fixture';
+import { startedLaptopAndPhone } from '../helpers/shell';
 import { useTestServer, type TestServer } from '../helpers/server';
 
 let srv: TestServer;
 useTestServer((s) => (srv = s));
 
-function controllerFor(dev: Device): ShellController {
-  return new ShellController({
-    state: dev.state, adapter: dev.adapter, configDir: '.obsidian', fetch: dev.net.fetch, webSocket: null, autoRun: false,
-    lock: createEngineLock(`trash-${Math.random()}`, { locks: null, registry: new Map() }), clock: dev.clock, random: dev.random,
-  });
-}
-
 async function setup() {
-  const user = await newUser(srv);
-  const dev = await newDevice(srv, user, { name: 'Laptop', vault: 'create' });
-  const phone = await makeClient(srv, user, { name: 'Phone', vault: dev.vaultId });
-  const c = controllerFor(dev);
-  await c.start();
+  const { dev, phone, c } = await startedLaptopAndPhone(srv);
   const sync = async () => {
     await c.engine!.runCycle();
     await settle([phone]);

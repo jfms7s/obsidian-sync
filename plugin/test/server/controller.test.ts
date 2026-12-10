@@ -11,19 +11,13 @@ import type { LocalState } from '../../src/state/store';
 import { makeClient, settle } from '../helpers/client';
 import { files, newDevice, newUser, text, type Device } from '../helpers/fixture';
 import type { FetchLike } from '../../src/api/client';
+import { controllerFor } from '../helpers/shell';
 import { useTestServer, type TestServer } from '../helpers/server';
 
 let srv: TestServer;
 useTestServer((s) => (srv = s));
 
 const flush = () => new Promise<void>((r) => setTimeout(r, 20));
-
-function controllerFor(dev: Device, extra: Partial<ShellOptions> = {}): ShellController {
-  return new ShellController({
-    state: dev.state, adapter: dev.adapter, configDir: '.obsidian', fetch: dev.net.fetch, webSocket: null, autoRun: false,
-    lock: createEngineLock('test-vault', { locks: null, registry: new Map() }), clock: dev.clock, random: dev.random, ...extra,
-  });
-}
 
 /** Whether the lock can be taken at once (and gives it straight back). */
 async function lockIsFree(lock: EngineLock): Promise<boolean> {
