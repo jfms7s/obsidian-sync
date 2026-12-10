@@ -116,9 +116,8 @@ function required(values: Values, flag: string): string {
   return v;
 }
 
-/** Runs one command; resolves with the exit code. */
-export async function run(argv: string[], io: Io): Promise<number> {
-  const [first, ...rest] = argv;
+/** What needs no command: no arguments, help, the version, or a command that does not exist. Null when a command was named. */
+function topLevel(first: string | undefined, io: Io): number | null {
   if (first === undefined) {
     io.err(`${USAGE}\n`);
     return EXIT_ERROR;
@@ -135,16 +134,28 @@ export async function run(argv: string[], io: Io): Promise<number> {
     io.err(`unknown command ${JSON.stringify(first)}\n\n${USAGE}\n`);
     return EXIT_ERROR;
   }
+  return null;
+}
+
+/** The message for arguments parseArgs refused. */
+function parseFailure(command: Command, err: unknown): string {
+  // A stray argument after --only is a folder name: sync's logs name no folder, so its errors quote no argument.
+  const code = (err as { code?: unknown }).code;
+  const quotesArgument = code === 'ERR_PARSE_ARGS_UNEXPECTED_POSITIONAL' || code === 'ERR_PARSE_ARGS_UNKNOWN_OPTION';
+  return command === 'sync' && quotesArgument ? 'unexpected argument; each folder needs its own --only' : (err as Error).message;
+}
+
+/** Runs one command; resolves with the exit code. */
+export async function run(argv: string[], io: Io): Promise<number> {
+  const [first, ...rest] = argv;
+  const early = topLevel(first, io);
+  if (early !== null) return early;
   const command = first as Command;
   let values: Values;
   try {
     values = parseArgs({ args: rest, options: { ...GLOBAL, ...COMMANDS[command] }, strict: true, allowPositionals: false }).values as Values;
   } catch (err) {
-    // A stray argument after --only is a folder name: sync's logs name no folder, so its errors quote no argument.
-    const code = (err as { code?: unknown }).code;
-    const quotesArgument = code === 'ERR_PARSE_ARGS_UNEXPECTED_POSITIONAL' || code === 'ERR_PARSE_ARGS_UNKNOWN_OPTION';
-    const message = command === 'sync' && quotesArgument ? 'unexpected argument; each folder needs its own --only' : (err as Error).message;
-    io.err(`${message}\n\n${USAGE}\n`);
+    io.err(`${parseFailure(command, err)}\n\n${USAGE}\n`);
     return EXIT_ERROR;
   }
   if (values.help) {
@@ -156,51 +167,81 @@ export async function run(argv: string[], io: Io): Promise<number> {
     return await dispatch(command, values, io, log);
   } catch (err) {
     log.error(describe(err));
-    return err instanceof CliError ? err.exitCode : isAuthFailure(err) ? EXIT_NEEDS_SETUP : EXIT_ERROR;
+    return exitCodeFor(err);
   }
 }
 
+/** Errors whose message is written for the person at the terminal. */
+const SHOWN_AS_IS = [CliError, StateLockedError, StateFileError, InsecureServerUrlError, NoTerminalError];
+
 function describe(err: unknown): string {
-  if (err instanceof CliError || err instanceof StateLockedError || err instanceof StateFileError || err instanceof InsecureServerUrlError || err instanceof NoTerminalError) return err.message;
+  if (SHOWN_AS_IS.some((type) => err instanceof type)) return (err as Error).message;
   if (isAuthFailure(err)) return `the server refused this device (${(err as Error).message}): obsync-cli logout, then obsync-cli login`;
   if (err instanceof NetworkError) return `cannot reach the server: ${err.message}`;
   if (err instanceof ApiError) return `the server said: ${err.message}`;
   return err instanceof Error ? (err.stack ?? err.message) : String(err);
 }
 
+function exitCodeFor(err: unknown): number {
+  if (err instanceof CliError) return err.exitCode;
+  return isAuthFailure(err) ? EXIT_NEEDS_SETUP : EXIT_ERROR;
+}
+
+interface Ctx {
+  dir: string;
+  values: Values;
+  io: Io;
+  log: Logger;
+}
+
+/** One run of a command: whether it changes the state (and so holds the lock), and what it does. */
+interface Plan {
+  locked: boolean;
+  run: (c: Ctx) => Promise<number>;
+}
+
+const reads = (run: Plan['run']): Plan => ({ locked: false, run });
+/** Everything that changes the state: one process at a time. */
+const changes = (run: Plan['run']): Plan => ({ locked: true, run });
+
+const inState = (fn: (ps: PersistentState, c: Ctx) => Promise<number>): Plan['run'] => (c) => withState(c.dir, (ps) => fn(ps, c));
+
+const PLANS: Record<Command, (values: Values) => Plan> = {
+  status: () => reads((c) => status(c.dir, c.io)),
+  login: () => changes(inState((ps, c) => login(ps, c.values, c.io, c.log))),
+  unlock: () => changes(inState((ps, c) => unlock(ps, c.values, c.io, c.log))),
+  vaults: (values) => (values.choose === undefined
+    ? reads(inState((ps, c) => listVaults(ps, c.io)))
+    : changes(inState((ps, c) => chooseVault(ps, values.choose as string, c.io, c.log)))),
+  deletions: (values) => (!values.release && !values.restore
+    ? reads(inState((ps, c) => listHeld(ps, c.io)))
+    : changes(inState((ps, c) => decideHeld(ps, c.values, c.io, c.log)))),
+  logout: () => changes((c) => logout(c.dir, c.io, c.log)),
+  sync: () => changes(inState((ps, c) => runSync(syncOptions(ps, c)))),
+};
+
+function syncOptions(ps: PersistentState, { values, io, log }: Ctx): Parameters<typeof runSync>[0] {
+  return {
+    ps, log, stop: io.stop,
+    vaultDir: required(values, 'vault-dir'),
+    once: values.once === true,
+    init: values.init === true,
+    only: Array.isArray(values.only) ? parseOnlyFolders(values.only) : null,
+    trash: values['no-trash'] !== true,
+    configDir: typeof values['config-dir'] === 'string' ? values['config-dir'] : '.obsidian',
+    ...heartbeatCheck(io.env),
+    ...(io.fetch ? { fetch: io.fetch } : {}),
+    ...(io.webSocket !== undefined ? { webSocket: io.webSocket } : {}),
+  };
+}
+
 async function dispatch(command: Command, values: Values, io: Io, log: Logger): Promise<number> {
-  const dir = stateDirFor(values, io.env);
-  if (command === 'status') return status(dir, io);
-  if (command === 'vaults' && values.choose === undefined) return withState(dir, (ps) => listVaults(ps, io));
-  if (command === 'deletions' && !values.release && !values.restore) return withState(dir, (ps) => listHeld(ps, io));
-  // Everything else changes the state: one process at a time.
-  const release = await acquireLock(await ensureDir(dir));
+  const ctx: Ctx = { dir: stateDirFor(values, io.env), values, io, log };
+  const plan = PLANS[command](values);
+  if (!plan.locked) return plan.run(ctx);
+  const release = await acquireLock(await ensureDir(ctx.dir));
   try {
-    switch (command) {
-      case 'login':
-        return await withState(dir, (ps) => login(ps, values, io, log));
-      case 'unlock':
-        return await withState(dir, (ps) => unlock(ps, values, io, log));
-      case 'vaults':
-        return await withState(dir, (ps) => chooseVault(ps, values.choose as string, io, log));
-      case 'deletions':
-        return await withState(dir, (ps) => decideHeld(ps, values, io, log));
-      case 'logout':
-        return await logout(dir, io, log);
-      case 'sync':
-        return await withState(dir, (ps) => runSync({
-          ps, log, stop: io.stop,
-          vaultDir: required(values, 'vault-dir'),
-          once: values.once === true,
-          init: values.init === true,
-          only: Array.isArray(values.only) ? parseOnlyFolders(values.only) : null,
-          trash: values['no-trash'] !== true,
-          configDir: typeof values['config-dir'] === 'string' ? values['config-dir'] : '.obsidian',
-          ...heartbeatCheck(io.env),
-          ...(io.fetch ? { fetch: io.fetch } : {}),
-          ...(io.webSocket !== undefined ? { webSocket: io.webSocket } : {}),
-        }));
-    }
+    return await plan.run(ctx);
   } finally {
     await release();
   }
