@@ -154,20 +154,7 @@ func TestPurgeTrash(t *testing.T) {
 	if err != nil || stats.FilesPurged != 1 || stats.VersionsDeleted != 0 {
 		t.Fatalf("stats = %+v, err %v", stats, err)
 	}
-	// The tombstone stays as the head, so a device that was offline for the
-	// whole trash period still learns about the deletion.
-	heads, _ := f.st.Heads(ctx, f.vault.ID, nil, 10)
-	if len(heads) != 1 || !heads[0].Deleted || !bytes.Equal(heads[0].VersionID, tomb.VersionID) {
-		t.Fatalf("heads = %+v", heads)
-	}
-	changes, _ := f.st.Changes(ctx, f.vault.ID, 0, 10)
-	if len(changes) != 1 || !bytes.Equal(changes[0].VersionID, tomb.VersionID) {
-		t.Fatalf("changes = %+v", changes)
-	}
-	hist, _ := f.st.History(ctx, f.vault.ID, storetest.FileID(1))
-	if len(hist) != 1 || !hist[0].Deleted {
-		t.Fatalf("history = %+v", hist)
-	}
+	expectTombstoneKept(t, f, tomb)
 	// Nothing is left to restore, so the file leaves the trash.
 	if trash, _ := f.st.Trash(ctx, f.vault.ID); len(trash) != 0 {
 		t.Fatalf("trash = %+v", trash)
@@ -181,8 +168,32 @@ func TestPurgeTrash(t *testing.T) {
 	if stats, _ := f.st.Prune(ctx, store.PrunePolicy{TrashCutoffMs: trashCutoff()}); stats.FilesPurged != 0 {
 		t.Fatalf("stats = %+v", stats)
 	}
+	expectRecreateOverTombstone(t, f, tomb)
+}
 
-	// The path can be created again on top of the tombstone.
+// expectTombstoneKept checks that a purge left the tombstone as the head, so a
+// device that was offline for the whole trash period still learns about the
+// deletion.
+func expectTombstoneKept(t *testing.T, f fixture, tomb store.Version) {
+	t.Helper()
+	heads, _ := f.st.Heads(ctx, f.vault.ID, nil, 10)
+	if len(heads) != 1 || !heads[0].Deleted || !bytes.Equal(heads[0].VersionID, tomb.VersionID) {
+		t.Fatalf("heads = %+v", heads)
+	}
+	changes, _ := f.st.Changes(ctx, f.vault.ID, 0, 10)
+	if len(changes) != 1 || !bytes.Equal(changes[0].VersionID, tomb.VersionID) {
+		t.Fatalf("changes = %+v", changes)
+	}
+	hist, _ := f.st.History(ctx, f.vault.ID, storetest.FileID(1))
+	if len(hist) != 1 || !hist[0].Deleted {
+		t.Fatalf("history = %+v", hist)
+	}
+}
+
+// expectRecreateOverTombstone checks that the path can be created again on top
+// of the tombstone.
+func expectRecreateOverTombstone(t *testing.T, f fixture, tomb store.Version) {
+	t.Helper()
 	out, _ := f.st.Commit(ctx, storetest.NewVersion(f.vault.ID, storetest.FileID(1), nil))
 	if out.Reason != store.CommitConflict || !bytes.Equal(out.HeadVersionID, tomb.VersionID) {
 		t.Fatalf("create without base = %+v, want a conflict naming the tombstone", out)
@@ -239,23 +250,22 @@ func TestDeadChunks(t *testing.T) {
 		t.Fatalf("dead = %+v, err %v (want chunks 2-4; chunk 1 is referenced)", dead, err)
 	}
 	before, _ := f.st.UsageBytes(ctx, f.vault.OwnerID)
-	ok, err := f.st.DeleteDeadChunk(ctx, dead[0], start+1)
-	if err != nil || !ok {
-		t.Fatalf("delete ok=%v err=%v", ok, err)
-	}
+	expectDeleteDeadChunk(t, f, dead[0], start+1, true, "delete")
 	if after, _ := f.st.UsageBytes(ctx, f.vault.OwnerID); after != before-dead[0].Size {
 		t.Fatalf("usage %d → %d", before, after)
 	}
-	if ok, err := f.st.DeleteDeadChunk(ctx, dead[0], start+1); err != nil || ok {
-		t.Fatalf("second delete ok=%v err=%v, want false and no error", ok, err)
-	}
+	expectDeleteDeadChunk(t, f, dead[0], start+1, false, "second delete")
 	// Touching a chunk (an exists-check before commit) rescues it.
 	f.clk.Advance(time.Minute)
-	if _, err := f.st.TouchChunks(ctx, f.vault.ID, [][]byte{dead[1].ChunkID}); err != nil {
-		t.Fatal(err)
-	}
-	if ok, err := f.st.DeleteDeadChunk(ctx, dead[1], start+1); err != nil || ok {
-		t.Fatalf("delete of a just-touched chunk ok=%v err=%v, want false and no error", ok, err)
+	succeeds(t)(f.st.TouchChunks(ctx, f.vault.ID, [][]byte{dead[1].ChunkID}))
+	expectDeleteDeadChunk(t, f, dead[1], start+1, false, "delete of a just-touched chunk")
+}
+
+// expectDeleteDeadChunk fails unless DeleteDeadChunk returns want and no error.
+func expectDeleteDeadChunk(t *testing.T, f fixture, c store.DeadChunk, cutoff int64, want bool, what string) {
+	t.Helper()
+	if ok, err := f.st.DeleteDeadChunk(ctx, c, cutoff); err != nil || ok != want {
+		t.Fatalf("%s ok=%v err=%v, want %v and no error", what, ok, err, want)
 	}
 }
 
@@ -313,6 +323,43 @@ func TestLeaseExpiry(t *testing.T) {
 	}
 }
 
+// seedSizedChunks seeds perVault chunks in each vault: 1 byte each in the
+// first vault, 2 in the second.
+func seedSizedChunks(t *testing.T, st *store.Store, vaults []store.Vault, perVault int) {
+	t.Helper()
+	for vi, v := range vaults {
+		for i := 0; i < perVault; i++ {
+			id := make([]byte, 32)
+			id[0], id[1] = byte(i>>8), byte(i)
+			storetest.SeedChunk(t, st, v.ID, id, int64(vi+1))
+		}
+	}
+}
+
+// freedByVault sums the sizes of the deleted chunks per vault and fails if the
+// rescued chunk is among them.
+func freedByVault(t *testing.T, deleted []store.DeadChunk, rescued store.DeadChunk) map[string]int64 {
+	t.Helper()
+	freed := map[string]int64{}
+	for _, c := range deleted {
+		if c.VaultID == rescued.VaultID && bytes.Equal(c.ChunkID, rescued.ChunkID) {
+			t.Fatal("the re-touched chunk was deleted")
+		}
+		freed[c.VaultID] += c.Size
+	}
+	return freed
+}
+
+// vaultBytesUsed returns the used bytes of each vault, by vault ID.
+func vaultBytesUsed(st *store.Store, userID string, vaults []store.Vault) map[string]int64 {
+	used := map[string]int64{}
+	for _, v := range vaults {
+		got, _ := st.VaultForMember(ctx, v.ID, userID)
+		used[v.ID] = got.BytesUsed
+	}
+	return used
+}
+
 // DeleteDeadChunks removes a whole batch in one transaction with the same
 // per-row liveness check as DeleteDeadChunk, and reduces each vault's usage
 // by what was actually deleted there.
@@ -321,13 +368,7 @@ func TestDeleteDeadChunksBatch(t *testing.T) {
 	u := storetest.SeedUser(t, st, "alice")
 	vaults := []store.Vault{storetest.SeedVault(t, st, u.ID), storetest.SeedVault(t, st, u.ID)}
 	const perVault = 300
-	for vi, v := range vaults {
-		for i := 0; i < perVault; i++ {
-			id := make([]byte, 32)
-			id[0], id[1] = byte(i>>8), byte(i)
-			storetest.SeedChunk(t, st, v.ID, id, int64(vi+1)) // 1 byte each in vault 0, 2 in vault 1
-		}
-	}
+	seedSizedChunks(t, st, vaults, perVault)
 	cutoff := clk.Now().UnixMilli() + 1
 	dead, err := st.DeadChunks(ctx, cutoff, 1000)
 	if err != nil || len(dead) != 2*perVault {
@@ -336,14 +377,8 @@ func TestDeleteDeadChunksBatch(t *testing.T) {
 	// One chunk is touched again (an exists-check) between listing and deleting.
 	clk.Advance(time.Minute)
 	rescued := dead[0]
-	if _, err := st.TouchChunks(ctx, rescued.VaultID, [][]byte{rescued.ChunkID}); err != nil {
-		t.Fatal(err)
-	}
-	before := map[string]int64{}
-	for _, v := range vaults {
-		got, _ := st.VaultForMember(ctx, v.ID, u.ID)
-		before[v.ID] = got.BytesUsed
-	}
+	succeeds(t)(st.TouchChunks(ctx, rescued.VaultID, [][]byte{rescued.ChunkID}))
+	before := vaultBytesUsed(st, u.ID, vaults)
 
 	deleted, err := st.DeleteDeadChunks(ctx, dead, cutoff)
 	if err != nil {
@@ -352,17 +387,11 @@ func TestDeleteDeadChunksBatch(t *testing.T) {
 	if len(deleted) != len(dead)-1 {
 		t.Fatalf("deleted %d of %d, want all but the re-touched one", len(deleted), len(dead))
 	}
-	freed := map[string]int64{}
-	for _, c := range deleted {
-		if c.VaultID == rescued.VaultID && bytes.Equal(c.ChunkID, rescued.ChunkID) {
-			t.Fatal("the re-touched chunk was deleted")
-		}
-		freed[c.VaultID] += c.Size
-	}
+	freed := freedByVault(t, deleted, rescued)
+	after := vaultBytesUsed(st, u.ID, vaults)
 	for _, v := range vaults {
-		got, _ := st.VaultForMember(ctx, v.ID, u.ID)
-		if got.BytesUsed != before[v.ID]-freed[v.ID] {
-			t.Errorf("vault %s usage %d, want %d", v.ID, got.BytesUsed, before[v.ID]-freed[v.ID])
+		if after[v.ID] != before[v.ID]-freed[v.ID] {
+			t.Errorf("vault %s usage %d, want %d", v.ID, after[v.ID], before[v.ID]-freed[v.ID])
 		}
 	}
 	if left, _ := st.DeadChunks(ctx, cutoff, 1000); len(left) != 0 {

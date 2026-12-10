@@ -17,9 +17,22 @@ func TestOrphanCandidates(t *testing.T) {
 	for i := range keys {
 		keys[i] = fmt.Sprintf("v/%04d", i)
 	}
-	if err := st.RecordOrphanCandidates(ctx, keys[:1000], "a", t0); err != nil {
-		t.Fatal(err)
-	}
+	expectRecorded(t, st, keys, t0)
+
+	// The same holder seeing a key again keeps when it first saw it; another
+	// holder starts the wait over.
+	t1 := t0.Add(25 * time.Hour)
+	expectHolderRules(t, st, keys, t0, t1)
+
+	// Candidates not seen since t1 are forgotten; so are dropped ones.
+	expectDropped(t, st, keys, t1)
+}
+
+// expectRecorded records the first 1000 keys as seen by a at t0 and checks the
+// count and what a lookup of all the keys finds.
+func expectRecorded(t *testing.T, st *store.Store, keys []string, t0 time.Time) {
+	t.Helper()
+	noErr(t, st.RecordOrphanCandidates(ctx, keys[:1000], "a", t0))
 	if n, err := st.CountOrphanCandidates(ctx); err != nil || n != 1000 {
 		t.Fatalf("count = %d, err %v; want 1000", n, err)
 	}
@@ -36,17 +49,15 @@ func TestOrphanCandidates(t *testing.T) {
 	if _, ok := got[keys[1000]]; ok {
 		t.Fatal("a key never recorded is a candidate")
 	}
+}
 
-	// The same holder seeing a key again keeps when it first saw it; another
-	// holder starts the wait over.
-	t1 := t0.Add(25 * time.Hour)
-	if err := st.RecordOrphanCandidates(ctx, []string{keys[0], keys[1]}, "a", t1); err != nil {
-		t.Fatal(err)
-	}
-	if err := st.RecordOrphanCandidates(ctx, []string{keys[2]}, "b", t1); err != nil {
-		t.Fatal(err)
-	}
-	got, err = st.OrphanCandidates(ctx, keys[:3])
+// expectHolderRules records keys again at t1, two by a and one by b, and
+// checks which first-seen time and holder each ends up with.
+func expectHolderRules(t *testing.T, st *store.Store, keys []string, t0, t1 time.Time) {
+	t.Helper()
+	noErr(t, st.RecordOrphanCandidates(ctx, []string{keys[0], keys[1]}, "a", t1))
+	noErr(t, st.RecordOrphanCandidates(ctx, []string{keys[2]}, "b", t1))
+	got, err := st.OrphanCandidates(ctx, keys[:3])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -56,16 +67,18 @@ func TestOrphanCandidates(t *testing.T) {
 			t.Errorf("%s = %+v, want %+v", k, c, w)
 		}
 	}
+}
 
-	// Candidates not seen since t1 are forgotten; so are dropped ones.
+// expectDropped forgets the candidates not seen since t1 and a dropped one,
+// and checks that only keys 0 and 2 are left.
+func expectDropped(t *testing.T, st *store.Store, keys []string, t1 time.Time) {
+	t.Helper()
 	n, err := st.DropOrphanCandidatesSeenBefore(ctx, t1)
 	if err != nil || n != 997 {
 		t.Fatalf("dropped %d unseen, err %v; want 997", n, err)
 	}
-	if err := st.DropOrphanCandidates(ctx, []string{keys[1], "never-recorded"}); err != nil {
-		t.Fatal(err)
-	}
-	got, err = st.OrphanCandidates(ctx, keys)
+	noErr(t, st.DropOrphanCandidates(ctx, []string{keys[1], "never-recorded"}))
+	got, err := st.OrphanCandidates(ctx, keys)
 	if err != nil {
 		t.Fatal(err)
 	}

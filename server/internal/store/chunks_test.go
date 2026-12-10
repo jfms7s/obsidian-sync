@@ -15,20 +15,12 @@ func TestInsertAndTouchChunks(t *testing.T) {
 	u := storetest.SeedUser(t, st, "alice")
 	v := storetest.SeedVault(t, st, u.ID)
 
-	inserted, err := st.InsertChunk(ctx, store.Chunk{VaultID: v.ID, ChunkID: storetest.ChunkID(1), BlobKey: "k1", Size: 100})
-	if err != nil || !inserted {
-		t.Fatalf("inserted=%v err=%v", inserted, err)
-	}
-	inserted, err = st.InsertChunk(ctx, store.Chunk{VaultID: v.ID, ChunkID: storetest.ChunkID(1), BlobKey: "k2", Size: 100})
-	if err != nil || inserted {
-		t.Fatalf("second insert inserted=%v err=%v, want false", inserted, err)
-	}
+	insertChunk(t, st, store.Chunk{VaultID: v.ID, ChunkID: storetest.ChunkID(1), BlobKey: "k1", Size: 100}, true)
+	insertChunk(t, st, store.Chunk{VaultID: v.ID, ChunkID: storetest.ChunkID(1), BlobKey: "k2", Size: 100}, false)
 	if key, size, _ := st.ChunkBlob(ctx, v.ID, storetest.ChunkID(1)); key != "k1" || size != 100 {
 		t.Fatalf("blob key = %q size %d, want the first upload's", key, size)
 	}
-	if used, _ := st.UsageBytes(ctx, u.ID); used != 100 {
-		t.Fatalf("usage = %d, want 100 (counted once)", used)
-	}
+	expectUsage(t, st, u.ID, 100) // counted once
 
 	exists, err := st.TouchChunks(ctx, v.ID, [][]byte{storetest.ChunkID(1), storetest.ChunkID(2)})
 	if err != nil || !exists[0] || exists[1] {
@@ -92,9 +84,7 @@ func TestInsertChunkEnforcesOwnerQuota(t *testing.T) {
 	v1 := storetest.SeedVault(t, st, small.ID)
 	v2 := storetest.SeedVault(t, st, small.ID)
 
-	if ok, err := st.InsertChunk(ctx, store.Chunk{VaultID: v1.ID, ChunkID: storetest.ChunkID(1), BlobKey: "k1", Size: 5}); err != nil || !ok {
-		t.Fatalf("first insert ok=%v err=%v", ok, err)
-	}
+	insertChunk(t, st, store.Chunk{VaultID: v1.ID, ChunkID: storetest.ChunkID(1), BlobKey: "k1", Size: 5}, true)
 	// Usage counts every vault the owner has.
 	_, err := st.InsertChunk(ctx, store.Chunk{VaultID: v2.ID, ChunkID: storetest.ChunkID(2), BlobKey: "k2", Size: 5})
 	if !errors.Is(err, store.ErrQuotaExceeded) {
@@ -103,20 +93,12 @@ func TestInsertChunkEnforcesOwnerQuota(t *testing.T) {
 	if _, _, err := st.ChunkBlob(ctx, v2.ID, storetest.ChunkID(2)); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("over-quota chunk was recorded: %v", err)
 	}
-	if used, _ := st.UsageBytes(ctx, small.ID); used != 5 {
-		t.Fatalf("usage = %d, want 5", used)
-	}
+	expectUsage(t, st, small.ID, 5)
 	// Exactly filling the quota is allowed.
-	if ok, err := st.InsertChunk(ctx, store.Chunk{VaultID: v2.ID, ChunkID: storetest.ChunkID(3), BlobKey: "k3", Size: 3}); err != nil || !ok {
-		t.Fatalf("filling insert ok=%v err=%v", ok, err)
-	}
+	insertChunk(t, st, store.Chunk{VaultID: v2.ID, ChunkID: storetest.ChunkID(3), BlobKey: "k3", Size: 3}, true)
 	// A chunk the vault already has costs nothing, even at the quota.
-	if ok, err := st.InsertChunk(ctx, store.Chunk{VaultID: v1.ID, ChunkID: storetest.ChunkID(1), BlobKey: "k4", Size: 5}); err != nil || ok {
-		t.Fatalf("duplicate insert ok=%v err=%v, want false, nil", ok, err)
-	}
-	if used, _ := st.UsageBytes(ctx, small.ID); used != 8 {
-		t.Fatalf("usage = %d, want 8", used)
-	}
+	insertChunk(t, st, store.Chunk{VaultID: v1.ID, ChunkID: storetest.ChunkID(1), BlobKey: "k4", Size: 5}, false)
+	expectUsage(t, st, small.ID, 8)
 }
 
 func TestInsertChunkUnknownVault(t *testing.T) {

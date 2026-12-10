@@ -15,7 +15,25 @@ import (
 func TestTOTPLifecycle(t *testing.T) {
 	st, _ := storetest.New(t)
 	u := storetest.SeedUser(t, st, "alice")
-	got, err := st.TOTP(ctx, u.ID)
+	expectTOTPOffForNewUser(t, st, u.ID)
+
+	codes := [][]byte{[]byte("h1"), []byte("h2"), []byte("h3")}
+	noErr(t, st.EnableTOTP(ctx, u.ID, []byte("secret"), 100, codes))
+	got, _ := st.TOTP(ctx, u.ID)
+	if !bytes.Equal(got.Secret, []byte("secret")) || got.LastStep != 100 || got.RecoveryLeft != 3 {
+		t.Fatalf("enabled = %+v", got)
+	}
+
+	expectTOTPSteps(t, st, u.ID)
+	expectRecoveryCodes(t, st, u.ID)
+	expectTOTPDisabled(t, st, u.ID)
+}
+
+// expectTOTPOffForNewUser checks that a new user has TOTP off, an unknown user
+// is not found, and no step is accepted while TOTP is off.
+func expectTOTPOffForNewUser(t *testing.T, st *store.Store, userID string) {
+	t.Helper()
+	got, err := st.TOTP(ctx, userID)
 	if err != nil || got.Secret != nil || got.PendingSecret != nil || got.LastStep != 0 || got.RecoveryLeft != 0 {
 		t.Fatalf("new user = %+v, err %v; want TOTP off", got, err)
 	}
@@ -23,58 +41,59 @@ func TestTOTPLifecycle(t *testing.T) {
 		t.Fatalf("unknown user err = %v", err)
 	}
 	// Nothing to use while TOTP is off.
-	if ok, _ := st.UseTOTPStep(ctx, u.ID, []byte("secret"), 5); ok {
+	if ok, _ := st.UseTOTPStep(ctx, userID, []byte("secret"), 5); ok {
 		t.Fatal("a step was accepted with TOTP off")
 	}
+}
 
-	codes := [][]byte{[]byte("h1"), []byte("h2"), []byte("h3")}
-	if err := st.EnableTOTP(ctx, u.ID, []byte("secret"), 100, codes); err != nil {
-		t.Fatal(err)
-	}
-	got, _ = st.TOTP(ctx, u.ID)
-	if !bytes.Equal(got.Secret, []byte("secret")) || got.LastStep != 100 || got.RecoveryLeft != 3 {
-		t.Fatalf("enabled = %+v", got)
-	}
-
+// expectTOTPSteps checks that a step is accepted only if it is newer than the
+// last one used and checked against the account's current secret.
+func expectTOTPSteps(t *testing.T, st *store.Store, userID string) {
+	t.Helper()
 	for _, tc := range []struct {
 		step int64
 		ok   bool
 	}{{100, false}, {99, false}, {101, true}, {101, false}, {103, true}} {
-		if ok, err := st.UseTOTPStep(ctx, u.ID, []byte("secret"), tc.step); err != nil || ok != tc.ok {
+		if ok, err := st.UseTOTPStep(ctx, userID, []byte("secret"), tc.step); err != nil || ok != tc.ok {
 			t.Fatalf("step %d: ok=%v err=%v, want %v", tc.step, ok, err, tc.ok)
 		}
 	}
 	// A step checked against another secret (one replaced meanwhile) is not recorded.
-	if ok, _ := st.UseTOTPStep(ctx, u.ID, []byte("old secret"), 200); ok {
+	if ok, _ := st.UseTOTPStep(ctx, userID, []byte("old secret"), 200); ok {
 		t.Fatal("a step was recorded for a secret that is no longer the account's")
 	}
-	if ok, _ := st.UseRecoveryCode(ctx, u.ID, []byte("h2")); !ok {
-		t.Fatal("unused recovery code refused")
+}
+
+// expectRecoveryCode fails with msg unless using the code gives want.
+func expectRecoveryCode(t *testing.T, st *store.Store, userID, code string, want bool, msg string) {
+	t.Helper()
+	if ok, _ := st.UseRecoveryCode(ctx, userID, []byte(code)); ok != want {
+		t.Fatal(msg)
 	}
-	if ok, _ := st.UseRecoveryCode(ctx, u.ID, []byte("h2")); ok {
-		t.Fatal("recovery code used twice")
-	}
-	if ok, _ := st.UseRecoveryCode(ctx, u.ID, []byte("nope")); ok {
-		t.Fatal("unknown recovery code accepted")
-	}
+}
+
+// expectRecoveryCodes uses the recovery codes (h1 to h3) of a user and checks
+// each is spent once and is not another user's.
+func expectRecoveryCodes(t *testing.T, st *store.Store, userID string) {
+	t.Helper()
+	expectRecoveryCode(t, st, userID, "h2", true, "unused recovery code refused")
+	expectRecoveryCode(t, st, userID, "h2", false, "recovery code used twice")
+	expectRecoveryCode(t, st, userID, "nope", false, "unknown recovery code accepted")
 	other := storetest.SeedUser(t, st, "bob")
-	if ok, _ := st.UseRecoveryCode(ctx, other.ID, []byte("h1")); ok {
-		t.Fatal("alice's recovery code worked for bob")
-	}
-	if got, _ := st.TOTP(ctx, u.ID); got.RecoveryLeft != 2 {
+	expectRecoveryCode(t, st, other.ID, "h1", false, "alice's recovery code worked for bob")
+	if got, _ := st.TOTP(ctx, userID); got.RecoveryLeft != 2 {
 		t.Fatalf("recovery left = %d, want 2", got.RecoveryLeft)
 	}
+}
 
-	if err := st.DisableTOTP(ctx, u.ID); err != nil {
-		t.Fatal(err)
-	}
-	got, _ = st.TOTP(ctx, u.ID)
+func expectTOTPDisabled(t *testing.T, st *store.Store, userID string) {
+	t.Helper()
+	noErr(t, st.DisableTOTP(ctx, userID))
+	got, _ := st.TOTP(ctx, userID)
 	if got.Secret != nil || got.LastStep != 0 || got.RecoveryLeft != 0 {
 		t.Fatalf("after disable = %+v", got)
 	}
-	if ok, _ := st.UseRecoveryCode(ctx, u.ID, []byte("h1")); ok {
-		t.Fatal("a recovery code worked with TOTP off")
-	}
+	expectRecoveryCode(t, st, userID, "h1", false, "a recovery code worked with TOTP off")
 	if err := st.DisableTOTP(ctx, ids.New()); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("disable unknown user err = %v", err)
 	}
@@ -135,45 +154,61 @@ func TestTOTPMigrationOnAnOldDatabase(t *testing.T) {
 func TestTOTPEnrolment(t *testing.T) {
 	st, _ := storetest.New(t)
 	u := storetest.SeedUser(t, st, "alice")
-	if ok, err := st.SetPendingTOTP(ctx, u.ID, []byte("first")); !ok || err != nil {
+	expectPendingReplaced(t, st, u.ID)
+	expectConfirmed(t, st, u.ID)
+	expectTOTPOnChangesNothing(t, st, u.ID)
+}
+
+// expectPendingReplaced checks that a second begin replaces the first pending
+// secret.
+func expectPendingReplaced(t *testing.T, st *store.Store, userID string) {
+	t.Helper()
+	if ok, err := st.SetPendingTOTP(ctx, userID, []byte("first")); !ok || err != nil {
 		t.Fatalf("begin: %v %v", ok, err)
 	}
-	if ok, _ := st.SetPendingTOTP(ctx, u.ID, []byte("second")); !ok {
+	if ok, _ := st.SetPendingTOTP(ctx, userID, []byte("second")); !ok {
 		t.Fatal("a second begin did not replace the first")
 	}
-	got, _ := st.TOTP(ctx, u.ID)
+	got, _ := st.TOTP(ctx, userID)
 	if !bytes.Equal(got.PendingSecret, []byte("second")) || got.Secret != nil {
 		t.Fatalf("pending = %+v", got)
 	}
-	// Confirming the replaced secret does nothing.
-	if ok, _ := st.ConfirmTOTP(ctx, u.ID, []byte("first"), 7, [][]byte{[]byte("x")}); ok {
+}
+
+// expectConfirmed checks that confirming the replaced secret does nothing and
+// confirming the pending one turns TOTP on.
+func expectConfirmed(t *testing.T, st *store.Store, userID string) {
+	t.Helper()
+	if ok, _ := st.ConfirmTOTP(ctx, userID, []byte("first"), 7, [][]byte{[]byte("x")}); ok {
 		t.Fatal("a replaced pending secret was confirmed")
 	}
-	if ok, err := st.ConfirmTOTP(ctx, u.ID, []byte("second"), 7, [][]byte{[]byte("h1"), []byte("h2")}); !ok || err != nil {
+	if ok, err := st.ConfirmTOTP(ctx, userID, []byte("second"), 7, [][]byte{[]byte("h1"), []byte("h2")}); !ok || err != nil {
 		t.Fatalf("confirm: %v %v", ok, err)
 	}
-	got, _ = st.TOTP(ctx, u.ID)
+	got, _ := st.TOTP(ctx, userID)
 	if !bytes.Equal(got.Secret, []byte("second")) || got.PendingSecret != nil || got.LastStep != 7 || got.RecoveryLeft != 2 {
 		t.Fatalf("after confirm = %+v", got)
 	}
-	// While on, begin and confirm change nothing.
-	if ok, _ := st.SetPendingTOTP(ctx, u.ID, []byte("third")); ok {
+}
+
+// expectTOTPOnChangesNothing checks that, while TOTP is on, begin and confirm
+// change nothing and recovery codes can be replaced, and that with TOTP off
+// they cannot.
+func expectTOTPOnChangesNothing(t *testing.T, st *store.Store, userID string) {
+	t.Helper()
+	if ok, _ := st.SetPendingTOTP(ctx, userID, []byte("third")); ok {
 		t.Fatal("begin accepted while TOTP is on")
 	}
-	if ok, _ := st.ConfirmTOTP(ctx, u.ID, []byte("second"), 9, nil); ok {
+	if ok, _ := st.ConfirmTOTP(ctx, userID, []byte("second"), 9, nil); ok {
 		t.Fatal("confirm accepted while TOTP is on")
 	}
-	if ok, err := st.ReplaceRecoveryCodes(ctx, u.ID, [][]byte{[]byte("n1")}); !ok || err != nil {
+	if ok, err := st.ReplaceRecoveryCodes(ctx, userID, [][]byte{[]byte("n1")}); !ok || err != nil {
 		t.Fatalf("replace codes: %v %v", ok, err)
 	}
-	if ok, _ := st.UseRecoveryCode(ctx, u.ID, []byte("h1")); ok {
-		t.Fatal("an old recovery code survived the replacement")
-	}
-	if ok, _ := st.UseRecoveryCode(ctx, u.ID, []byte("n1")); !ok {
-		t.Fatal("the new recovery code was refused")
-	}
-	_ = st.DisableTOTP(ctx, u.ID)
-	if ok, _ := st.ReplaceRecoveryCodes(ctx, u.ID, [][]byte{[]byte("n2")}); ok {
+	expectRecoveryCode(t, st, userID, "h1", false, "an old recovery code survived the replacement")
+	expectRecoveryCode(t, st, userID, "n1", true, "the new recovery code was refused")
+	_ = st.DisableTOTP(ctx, userID)
+	if ok, _ := st.ReplaceRecoveryCodes(ctx, userID, [][]byte{[]byte("n2")}); ok {
 		t.Fatal("recovery codes replaced with TOTP off")
 	}
 }
