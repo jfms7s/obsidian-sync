@@ -80,6 +80,35 @@ async function screen(deviceName: string, opts: { clock?: Clock } = {}): Promise
 }
 const deviceNames = new WeakMap<Screen, string>();
 
+const PASSPHRASE = 'a long enough passphrase';
+
+/** Fills the sign-in form from the server address and account, and presses Sign in. */
+async function signIn(s: Screen, user: { username: string; password: string }): Promise<void> {
+  await s.render();
+  s.type('Server address', srv.url);
+  s.type('Username', user.username);
+  s.type('Password', user.password);
+  await s.press('Sign in');
+}
+
+/** Chooses a passphrase, creates the keys and confirms the recovery words. */
+async function createKeys(s: Screen, passphrase: string): Promise<void> {
+  s.type('Passphrase', passphrase);
+  s.type('Repeat the passphrase', passphrase);
+  await s.press('Create keys');
+  await s.press('I have saved them');
+}
+
+/** A signed-in, unlocked, syncing device on a new vault. */
+async function syncingDevice(user: { username: string; password: string }, opts: { clock?: Clock } = {}): Promise<Screen> {
+  const s = await screen('laptop', opts);
+  await signIn(s, user);
+  await createKeys(s, PASSPHRASE);
+  await s.press('Create vault');
+  await s.press('Start syncing');
+  return s;
+}
+
 describe('the settings tab', () => {
   it('takes a first device from sign-in to a synced vault, and a second device through unlocking', async () => {
     const user = await newUser(srv);
@@ -151,11 +180,7 @@ describe('the settings tab', () => {
 
     // A second device: unlock with the passphrase, choose the vault.
     const second = await screen('phone');
-    await second.render();
-    second.type('Server address', srv.url);
-    second.type('Username', user.username);
-    second.type('Password', user.password);
-    await second.press('Sign in');
+    await signIn(second, user);
     expect(second.setting('Unlock this device').heading).toBe(true);
     second.type('Passphrase', 'not the passphrase');
     await second.press('Unlock');
@@ -178,25 +203,14 @@ describe('the settings tab', () => {
   it('lets a device that another device removed sign in again from the settings tab', async () => {
     const user = await newUser(srv);
     const first = await screen('laptop');
-    await first.render();
-    first.type('Server address', srv.url);
-    first.type('Username', user.username);
-    first.type('Password', user.password);
-    await first.press('Sign in');
-    first.type('Passphrase', 'cat dog sun pie'); // four words, under 16 characters
-    first.type('Repeat the passphrase', 'cat dog sun pie');
-    await first.press('Create keys');
-    await first.press('I have saved them');
+    await signIn(first, user);
+    await createKeys(first, 'cat dog sun pie'); // four words, under 16 characters
     await first.press('Create vault');
     await first.press('Start syncing');
     expect(first.shell.engine).not.toBeNull();
 
     const second = await screen('phone');
-    await second.render();
-    second.type('Server address', srv.url);
-    second.type('Username', user.username);
-    second.type('Password', user.password);
-    await second.press('Sign in');
+    await signIn(second, user);
     second.type('Passphrase', 'cat dog sun pie');
     await second.press('Unlock');
     await second.press('Use this vault');
@@ -235,15 +249,8 @@ describe('the settings tab', () => {
   it('does not say that sync has started when the engine could not start', async () => {
     const user = await newUser(srv);
     const s = await screen('laptop');
-    await s.render();
-    s.type('Server address', srv.url);
-    s.type('Username', user.username);
-    s.type('Password', user.password);
-    await s.press('Sign in');
-    s.type('Passphrase', 'a long enough passphrase');
-    s.type('Repeat the passphrase', 'a long enough passphrase');
-    await s.press('Create keys');
-    await s.press('I have saved them');
+    await signIn(s, user);
+    await createKeys(s, 'a long enough passphrase');
 
     await s.press('Create vault');
     const start = vi.spyOn(s.shell, 'start').mockResolvedValueOnce({ ok: false, reason: 'locked' });
@@ -269,18 +276,7 @@ describe('the settings tab', () => {
 
   it('shows a large deletion on hold, restores it here, and deletes the next one everywhere after a confirmation', async () => {
     const user = await newUser(srv);
-    const s = await screen('laptop');
-    await s.render();
-    s.type('Server address', srv.url);
-    s.type('Username', user.username);
-    s.type('Password', user.password);
-    await s.press('Sign in');
-    s.type('Passphrase', 'a long enough passphrase');
-    s.type('Repeat the passphrase', 'a long enough passphrase');
-    await s.press('Create keys');
-    await s.press('I have saved them');
-    await s.press('Create vault');
-    await s.press('Start syncing');
+    const s = await syncingDevice(user);
     const notes = Array.from({ length: 60 }, (_, i) => `notes/n${i}.md`);
     for (const p of notes) await s.adapter.write(p, new TextEncoder().encode(`${p}\n`));
     await s.shell.engine!.runCycle();
@@ -313,15 +309,8 @@ describe('the settings tab', () => {
   it('edits the rules for every device in .obsyncignore, listing the lines it skips', async () => {
     const user = await newUser(srv);
     const s = await screen('laptop');
-    await s.render();
-    s.type('Server address', srv.url);
-    s.type('Username', user.username);
-    s.type('Password', user.password);
-    await s.press('Sign in');
-    s.type('Passphrase', 'a long enough passphrase');
-    s.type('Repeat the passphrase', 'a long enough passphrase');
-    await s.press('Create keys');
-    await s.press('I have saved them');
+    await signIn(s, user);
+    await createKeys(s, 'a long enough passphrase');
     await s.press('Create vault');
     expect(s.text()).toMatch(/\.obsyncignore apply on every device too/);
     await s.press('Start syncing');
@@ -346,18 +335,7 @@ describe('the settings tab', () => {
 
   it('offers to remove files a new rule matches from the server, and does so only when confirmed', async () => {
     const user = await newUser(srv);
-    const s = await screen('laptop');
-    await s.render();
-    s.type('Server address', srv.url);
-    s.type('Username', user.username);
-    s.type('Password', user.password);
-    await s.press('Sign in');
-    s.type('Passphrase', 'a long enough passphrase');
-    s.type('Repeat the passphrase', 'a long enough passphrase');
-    await s.press('Create keys');
-    await s.press('I have saved them');
-    await s.press('Create vault');
-    await s.press('Start syncing');
+    const s = await syncingDevice(user);
     await s.adapter.write('.venv/lib/a.py', new TextEncoder().encode('x = 1\n'));
     await s.adapter.write('note.md', new TextEncoder().encode('note\n'));
     await s.shell.engine!.runCycle();
@@ -394,18 +372,7 @@ describe('the settings tab', () => {
 
   it('restores a group of deleted files from the trash view with one confirmation', async () => {
     const user = await newUser(srv);
-    const s = await screen('laptop');
-    await s.render();
-    s.type('Server address', srv.url);
-    s.type('Username', user.username);
-    s.type('Password', user.password);
-    await s.press('Sign in');
-    s.type('Passphrase', 'a long enough passphrase');
-    s.type('Repeat the passphrase', 'a long enough passphrase');
-    await s.press('Create keys');
-    await s.press('I have saved them');
-    await s.press('Create vault');
-    await s.press('Start syncing');
+    const s = await syncingDevice(user);
     for (const p of ['a.md', 'b.md', 'c.md']) await s.adapter.write(p, new TextEncoder().encode(`${p}\n`));
     await s.shell.engine!.runCycle();
     for (const p of ['a.md', 'b.md', 'c.md']) await s.adapter.remove(p);
@@ -430,18 +397,7 @@ describe('the settings tab', () => {
 
   it('turns settings sync on with its defaults, per file and per plugin, and syncs what it names', async () => {
     const user = await newUser(srv);
-    const s = await screen('laptop');
-    await s.render();
-    s.type('Server address', srv.url);
-    s.type('Username', user.username);
-    s.type('Password', user.password);
-    await s.press('Sign in');
-    s.type('Passphrase', 'a long enough passphrase');
-    s.type('Repeat the passphrase', 'a long enough passphrase');
-    await s.press('Create keys');
-    await s.press('I have saved them');
-    await s.press('Create vault');
-    await s.press('Start syncing');
+    const s = await syncingDevice(user);
     const enc = (t: string) => new TextEncoder().encode(t);
     await s.adapter.write('.obsidian/app.json', enc('{"vimMode":true}'));
     await s.adapter.write('.obsidian/hotkeys.json', enc('{}'));
@@ -484,18 +440,7 @@ describe('the settings tab', () => {
 
   it('saves ignore rules, reports bad lines by their line number, and signs out after a confirmation', async () => {
     const user = await newUser(srv);
-    const s = await screen('laptop');
-    await s.render();
-    s.type('Server address', srv.url);
-    s.type('Username', user.username);
-    s.type('Password', user.password);
-    await s.press('Sign in');
-    s.type('Passphrase', 'a long enough passphrase');
-    s.type('Repeat the passphrase', 'a long enough passphrase');
-    await s.press('Create keys');
-    await s.press('I have saved them');
-    await s.press('Create vault');
-    await s.press('Start syncing');
+    const s = await syncingDevice(user);
 
     const area = s.field('Ignored files');
     area.type('# my rules\nScratch/\n\n!keep.md');
@@ -521,18 +466,7 @@ describe('the settings tab', () => {
   it('shows the storage used, adds the vault line once the account owns two vaults, hides both on a failure, and refreshes after a sync at most once a minute', async () => {
     const user = await newUser(srv);
     const clock = new ManualClock(Date.now());
-    const s = await screen('laptop', { clock });
-    await s.render();
-    s.type('Server address', srv.url);
-    s.type('Username', user.username);
-    s.type('Password', user.password);
-    await s.press('Sign in');
-    s.type('Passphrase', 'a long enough passphrase');
-    s.type('Repeat the passphrase', 'a long enough passphrase');
-    await s.press('Create keys');
-    await s.press('I have saved them');
-    await s.press('Create vault');
-    await s.press('Start syncing');
+    const s = await syncingDevice(user, { clock });
     expect(s.setting('Sync').heading).toBe(true);
     await s.render();
     expect(s.text()).toMatch(/Storage: \d+(\.\d)? (B|KB) of \d+(\.\d)? [KMGT]?B used/);
@@ -575,18 +509,7 @@ describe('the settings tab', () => {
   }, 120_000);
   it('turns two-step sign-in on, asks a new device for a code only when the server does, and turns it off with a recovery code', async () => {
     const user = await newUser(srv);
-    const s = await screen('laptop');
-    await s.render();
-    s.type('Server address', srv.url);
-    s.type('Username', user.username);
-    s.type('Password', user.password);
-    await s.press('Sign in');
-    s.type('Passphrase', 'a long enough passphrase');
-    s.type('Repeat the passphrase', 'a long enough passphrase');
-    await s.press('Create keys');
-    await s.press('I have saved them');
-    await s.press('Create vault');
-    await s.press('Start syncing');
+    const s = await syncingDevice(user);
 
     expect(s.setting('Two-step sign-in').heading).toBe(true);
     expect(s.setting('Off').desc).toMatch(/authenticator app/);
@@ -643,18 +566,7 @@ describe('the settings tab', () => {
 
   it('hides the two-step sign-in section when the server cannot say (an older server, or a failure)', async () => {
     const user = await newUser(srv);
-    const s = await screen('laptop');
-    await s.render();
-    s.type('Server address', srv.url);
-    s.type('Username', user.username);
-    s.type('Password', user.password);
-    await s.press('Sign in');
-    s.type('Passphrase', 'a long enough passphrase');
-    s.type('Repeat the passphrase', 'a long enough passphrase');
-    await s.press('Create keys');
-    await s.press('I have saved them');
-    await s.press('Create vault');
-    await s.press('Start syncing');
+    const s = await syncingDevice(user);
     const setup = (s.tab as unknown as { setup: { twoStepStatus(): Promise<unknown> } }).setup;
     const old = vi.spyOn(setup, 'twoStepStatus').mockResolvedValueOnce(null);
     await s.render();
@@ -667,25 +579,8 @@ describe('the settings tab', () => {
     await s.shell.stop();
   }, 120_000);
   describe('reset passphrase and recovery words', () => {
-    const OLD = 'a long enough passphrase';
     const NEW = 'a brand new passphrase';
 
-    /** A signed-in, unlocked, syncing device. */
-    async function readyDevice(user: { username: string; password: string }): Promise<Screen> {
-      const s = await screen('laptop');
-      await s.render();
-      s.type('Server address', srv.url);
-      s.type('Username', user.username);
-      s.type('Password', user.password);
-      await s.press('Sign in');
-      s.type('Passphrase', OLD);
-      s.type('Repeat the passphrase', OLD);
-      await s.press('Create keys');
-      await s.press('I have saved them');
-      await s.press('Create vault');
-      await s.press('Start syncing');
-      return s;
-    }
     const fill = (s: Screen, pass: string, repeat: string, password: string) => {
       s.type('New passphrase', pass);
       s.type('Repeat the new passphrase', repeat);
@@ -694,7 +589,7 @@ describe('the settings tab', () => {
 
     it('shows the reset section only on an unlocked device', async () => {
       const user = await newUser(srv);
-      const first = await readyDevice(user);
+      const first = await syncingDevice(user);
       expect(first.setting('Reset passphrase and recovery words').heading).toBe(true);
       expect(first.button('Reset passphrase and recovery words')).toBeTruthy();
 
@@ -705,11 +600,7 @@ describe('the settings tab', () => {
 
       // Signed in but locked (a second device before unlocking): no section.
       const locked = await screen('phone');
-      await locked.render();
-      locked.type('Server address', srv.url);
-      locked.type('Username', user.username);
-      locked.type('Password', user.password);
-      await locked.press('Sign in');
+      await signIn(locked, user);
       expect(locked.setting('Unlock this device').heading).toBe(true);
       expect(() => locked.setting('Reset passphrase and recovery words')).toThrow();
       await first.shell.stop();
@@ -717,7 +608,7 @@ describe('the settings tab', () => {
 
     it('checks the repeat locally, then shows the recovery-words step with the new words, which open the bundle', async () => {
       const user = await newUser(srv);
-      const s = await readyDevice(user);
+      const s = await syncingDevice(user);
       const session = (await s.state.getSession())!;
       const keysBefore = await s.state.getUserKeys();
       const putsBefore = s.net.count('PUT', '/v1/keys');
@@ -753,7 +644,7 @@ describe('the settings tab', () => {
 
     it('keeps the form and shows a notice when the account password is wrong, leaving the device unlocked', async () => {
       const user = await newUser(srv);
-      const s = await readyDevice(user);
+      const s = await syncingDevice(user);
       const session = (await s.state.getSession())!;
       const before = await apiFor(session).getKeyBundle();
       fill(s, NEW, NEW, 'not the password');
@@ -770,7 +661,7 @@ describe('the settings tab', () => {
 
     it('keeps the form and shows no words when the upload fails on the network', async () => {
       const user = await newUser(srv);
-      const s = await readyDevice(user);
+      const s = await syncingDevice(user);
       const session = (await s.state.getSession())!;
       const before = await apiFor(session).getKeyBundle();
       fill(s, NEW, NEW, user.password);
@@ -793,7 +684,7 @@ describe('the settings tab', () => {
 
     it('shows the new words on the next render when the upload landed but its response was lost', async () => {
       const user = await newUser(srv);
-      const s = await readyDevice(user);
+      const s = await syncingDevice(user);
       const session = (await s.state.getSession())!;
       const before = await apiFor(session).getKeyBundle();
       fill(s, NEW, NEW, user.password);
@@ -816,7 +707,7 @@ describe('the settings tab', () => {
 
     it('still shows the words after a restart while offline once the upload succeeded', async () => {
       const user = await newUser(srv);
-      const s = await readyDevice(user);
+      const s = await syncingDevice(user);
       fill(s, NEW, NEW, user.password);
       await s.press('Reset passphrase and recovery words');
       expect(s.setting('Write down your recovery words').heading).toBe(true);
