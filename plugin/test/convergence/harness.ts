@@ -235,441 +235,604 @@ function maintenanceChanged(output: string): boolean {
   return /\b[1-9]\d* (?:versions? pruned|files? purged|chunks? deleted)/.test(output);
 }
 
-export async function runSeed(srv: TestServer, o: SeedOptions): Promise<SeedReport> {
-  const rnd = seededRandom(o.seed);
-  const n = o.clients ?? 3;
-  const steps = o.steps ?? 60;
-  const fleet = o.fleet ?? fleetFor(o.seed);
-  const coarse = o.coarseMtime ?? coarseMtimeFor(o.seed);
-  const label = coarse ? `${fleet}, dev1 with whole-second mtimes` : fleet;
-  const withBig = o.seed % 10 === 0;
-  const caseOps = fleet !== 'mixed';
-  const paths = [...TEXT_PATHS, ...BINARY_PATHS, ...(withBig ? [BIG_PATH] : [])];
-  // Case variants of file names and of the top folder ('notes/d.md' next to 'Notes/e.md').
-  const universe = caseOps ? [...new Set([...paths, ...paths.map(caseVariant), ...paths.map(folderCaseVariant)])] : paths;
-  const clock = new ManualClock(Date.UTC(2026, 0, 1));
-  const user: User = { username: `conv${o.seed}x${Math.floor(rnd.float() * 1e9)}`, password: 'password123' };
-  await srv.createUser(user.username, user.password);
+/** The seed's operations by name: the SeedRun method that runs each. */
+const OP_METHODS = {
+  create: 'opCreate',
+  edit: 'opEdit',
+  'edit-mid-cycle': 'opEditMidCycle',
+  rename: 'opRename',
+  'case-rename': 'opCaseRename',
+  delete: 'opDelete',
+  network: 'opNetwork',
+  'lose-commit': 'opLoseCommit',
+  'crash-after-commit': 'opCrashAfterCommit',
+  restart: 'opRestart',
+  'history-restore': 'opHistoryRestore',
+  'trash-restore': 'opTrashRestore',
+  ignore: 'opIgnore',
+  backup: 'opBackup',
+  'hot-backup': 'opHotBackup',
+  'restore-backup': 'opRestoreBackup',
+  maintenance: 'opMaintenance',
+  sync: 'opSync',
+} as const;
 
-  const clients: SimClient[] = [];
+type OpName = keyof typeof OP_METHODS;
+
+/** What an operation works with: the step, the device it runs on (and its index), that device's files, and the recorder. */
+interface OpEnv {
+  step: number;
+  ci: number;
+  c: SimClient;
+  existing: string[];
+  /** Records the operation as run, and as an effect unless changed is false. */
+  did: (what: string, changed?: boolean) => void;
+}
+
+/** The operation a roll in [0, 1) picks: the first of OPS whose running total exceeds it, else a sync. */
+function pickOp(roll: number): OpName {
+  let acc = 0;
+  for (const [name, weight] of OPS) {
+    acc += weight;
+    if (roll < acc) return name as OpName;
+  }
+  return 'sync';
+}
+
+/** Stops every client's engine and closes its state; the first failure to stop, if any. */
+async function stopClients(clients: SimClient[]): Promise<unknown> {
+  let stopError: unknown = null;
+  for (const c of clients) {
+    try {
+      await c.engine.stop();
+    } catch (err) {
+      stopError ??= err;
+    } finally {
+      c.state.close();
+    }
+  }
+  return stopError;
+}
+
+/** The paths a seed's operations pick from: with case variants of the names and of the top folder ('notes/d.md' next to 'Notes/e.md') when caseOps. */
+function pathUniverse(seed: number, caseOps: boolean): string[] {
+  const withBig = seed % 10 === 0;
+  const paths = [...TEXT_PATHS, ...BINARY_PATHS, ...(withBig ? [BIG_PATH] : [])];
+  return caseOps ? [...new Set([...paths, ...paths.map(caseVariant), ...paths.map(folderCaseVariant)])] : paths;
+}
+
+/** How the copy tracker compares names: as the fleet's devices do. */
+const foldNameFor = (fleet: Fleet) => (p: string): string => (fleet === 'sensitive' ? p : caseFold(p));
+
+/** One seed: the devices, the random operations and what is tracked for the end-of-seed checks. */
+class SeedRun {
+  readonly rnd: ReturnType<typeof seededRandom>;
+  readonly n: number;
+  readonly steps: number;
+  readonly fleet: Fleet;
+  readonly coarse: boolean;
+  readonly label: string;
+  readonly caseOps: boolean;
+  readonly universe: string[];
+  readonly clock = new ManualClock(Date.UTC(2026, 0, 1));
+  readonly clients: SimClient[] = [];
+  readonly log: string[] = [];
+  readonly ops: Record<string, number> = {};
+  readonly effects: Record<string, number> = {};
+  /** Armed lost commit responses (lose-commit), counted as effects at the end once they fired. */
+  readonly armedLosses: LostResponse[] = [];
+  readonly written = new Set<string>();
+  readonly removed = new Set<string>();
+  /** Copies the harness itself renamed (a case-only rename of a copy): the copy keeps its name pattern but has no event under the new name. */
+  readonly renamedCopies = new Set<string>();
+  readonly copies: CopyTracker;
+  private backup: string | null = null;
+  /** How much older than now the server's data is taken to be at the next maintenance pass. */
+  private serverAgeMs = 0;
+  private tokenN = 0;
+  private currentStep = 0;
+  private readonly eventsRead: number[] = [];
+  /** The server's view, past every device's simulated network (which may be offline or losing responses). */
+  private observer!: ApiClient;
+
+  constructor(private readonly srv: TestServer, private readonly o: SeedOptions) {
+    this.rnd = seededRandom(o.seed);
+    this.n = o.clients ?? 3;
+    this.steps = o.steps ?? 60;
+    this.fleet = o.fleet ?? fleetFor(o.seed);
+    this.coarse = o.coarseMtime ?? coarseMtimeFor(o.seed);
+    this.label = this.coarse ? `${this.fleet}, dev1 with whole-second mtimes` : this.fleet;
+    this.caseOps = this.fleet !== 'mixed';
+    this.universe = pathUniverse(o.seed, this.caseOps);
+    // Every copy an event reported (conflict, or a collision notice naming it), the copies on the
+    // devices after every step, and the copy names the harness deleted or renamed away.
+    this.copies = new CopyTracker(foldNameFor(this.fleet));
+  }
+
+  private user: User | null = null;
+
+  async createUser(): Promise<void> {
+    const user: User = { username: `conv${this.o.seed}x${Math.floor(this.rnd.float() * 1e9)}`, password: 'password123' };
+    await this.srv.createUser(user.username, user.password);
+    this.user = user;
+  }
+
+  async addClients(): Promise<void> {
+    const { o, n, fleet, clients } = this;
+    for (let i = 0; i < n; i++) {
+      clients.push(await makeClient(this.srv, this.user!, {
+        name: `dev${i}`, vault: i === 0 ? 'create' : clients[0]!.vaultId,
+        random: seededRandom(o.seed * 1000 + i + 1), clock: this.clock,
+        caseInsensitive: fleet === 'insensitive' || (fleet === 'mixed' && i === n - 1),
+        coarseMtime: this.coarse && i === 1,
+      }));
+    }
+    this.eventsRead.push(...clients.map(() => 0));
+    this.observer = apiFor(clients[0]!.session, { fetch: fetchTransport });
+  }
+
+  /** The random operations, one per step, each followed by a look at the conflict copies. */
+  async play(): Promise<void> {
+    for (let step = 0; step < this.steps; step++) {
+      this.currentStep = step;
+      this.clock.advance(this.rnd.int(120_000));
+      const ci = this.rnd.int(this.n);
+      const c = this.clients[ci]!;
+      const existing = await this.localFiles(c);
+      const op = pickOp(this.rnd.float());
+      const did = (what: string, changed = true) => {
+        this.ops[op] = (this.ops[op] ?? 0) + 1;
+        if (changed) this.effects[op] = (this.effects[op] ?? 0) + 1;
+        this.log.push(`${step} ${c.name} ${what}`);
+      };
+      await this[OP_METHODS[op]]({ step, ci, c, existing, did });
+      this.collectCopies(step);
+      await this.scanCopies(step);
+    }
+  }
+
+  /** Brings every device back online and un-ignored, lets them settle, and counts the lost commit responses that fired. */
+  async finish(): Promise<void> {
+    const { clients, steps } = this;
+    for (const c of clients) c.net.setOnline(true);
+    for (const c of clients) if (c.ignoreGlobs.length > 0) await c.setIgnore([]); // everything syncs again
+    await settle(clients, 40);
+    this.collectCopies(steps);
+    await this.scanCopies(steps);
+    this.effects['lose-commit'] = this.armedLosses.filter((l) => l.fired).length;
+    if (this.effects['lose-commit'] === 0) delete this.effects['lose-commit'];
+  }
+
+  outcome(): Outcome {
+    const { o, label, clients, log, written, removed, renamedCopies, copies } = this;
+    return { seed: o.seed, label, clients, log, written, removed, renamedCopies, copies };
+  }
+
+  report(files: number, conflictCopies: number): SeedReport {
+    return { seed: this.o.seed, fleet: this.fleet, coarseMtime: this.coarse, files, conflictCopies, tokens: this.written.size, ops: this.ops, effects: this.effects, log: this.log };
+  }
+
+  private token(c: number): string {
+    // Fixed width, so replacing one token with another keeps a file's length.
+    const t = `<<s${this.o.seed}.c${c}.t${String(this.tokenN++).padStart(4, '0')}>>`;
+    this.written.add(t);
+    return t;
+  }
+
+  private collectCopies(step: number): void {
+    this.clients.forEach((c, i) => {
+      for (const e of c.events.slice(this.eventsRead[i])) {
+        if (e.type === 'conflict') this.copies.report({ path: e.conflictPath, device: c.name, step, kind: 'conflict' });
+        else if (e.type === 'notice' && e.conflictPath !== undefined) this.copies.report({ path: e.conflictPath, device: c.name, step, kind: 'collision' });
+      }
+      this.eventsRead[i] = c.events.length;
+    });
+  }
+
+  private async liveOnServer(paths: string[]): Promise<boolean> {
+    const first = this.clients[0]!;
+    const ids = new Set<string>();
+    for (const p of paths) ids.add(toHex(await fileIdFor(first.ring.namingKey, p)));
+    return (await liveHeads(this.observer, first.vaultId)).some((id) => ids.has(id));
+  }
+
+  private async scanCopies(step: number): Promise<void> {
+    const onDevices: string[] = [];
+    for (const c of this.clients) for (const p of await c.adapter.list()) if (CONFLICT_COPY_PATTERN.test(p)) onDevices.push(p);
+    await this.copies.scan(step, onDevices, (paths) => this.liveOnServer(paths));
+  }
+
+  private noteRemoval(p: string): void {
+    if (CONFLICT_COPY_PATTERN.test(p)) this.copies.removed(p, this.currentStep);
+  }
+
+  /** A new file can be created at p here: nothing there, no folder with files at p, no file where a folder must be. */
+  private async placeFree(c: SimClient, p: string): Promise<boolean> {
+    if ((await c.adapter.stat(p)) || (await c.adapter.hasFolder(p))) return false;
+    const parts = p.split('/');
+    for (let i = 1; i < parts.length; i++) if (await c.adapter.stat(parts.slice(0, i).join('/'))) return false;
+    return true;
+  }
+
+  private async freeAmong(c: SimClient, candidates: readonly string[]): Promise<string[]> {
+    const out: string[] = [];
+    for (const p of candidates) if (await this.placeFree(c, p)) out.push(p);
+    return out;
+  }
+
+  private payload(p: string, t: string): Uint8Array {
+    const { rnd } = this;
+    if (p.toLowerCase().endsWith(BIG_PATH)) {
+      // The first chunk is the same in every version (so the server has it already) unless the
+      // write also touches it; the token that tells versions apart is in the last chunk.
+      const data = new Uint8Array(CHUNK_SIZE + 4096).fill(0x41);
+      const tb = enc.encode(t);
+      data.set(tb, data.length - tb.length - 8);
+      if (rnd.float() < 0.4) data.set(tb, 16);
+      return data;
+    }
+    return isBinary(p) ? new Uint8Array([...rnd.bytes(8), ...enc.encode(t), ...rnd.bytes(8)]) : enc.encode(`# ${p}\n${t}\n`);
+  }
+
+  private async localFiles(c: SimClient): Promise<string[]> {
+    return (await c.adapter.list()).filter((p) => !p.startsWith('.'));
+  }
+
+  /** Tokens that were in path (before) and are not any more: removed on purpose. */
+  private async noteRemovedTokens(c: SimClient, p: string, before: readonly string[]): Promise<void> {
+    const after = new Set(tokensIn((await c.adapter.read(p)) ?? new Uint8Array(0)));
+    for (const t of before) if (!after.has(t)) this.removed.add(t);
+  }
+
+  /**
+   * A user edit of p (whose content is old) on device ci: a binary file is
+   * overwritten (same length: tokens have a fixed width); a text file gets a
+   * token line inserted, or with replace one of its token lines replaced,
+   * which keeps its length.
+   */
+  private async userEdit(c: SimClient, ci: number, p: string, old: Uint8Array, replace: boolean): Promise<string> {
+    const t = this.token(ci);
+    if (isBinary(p)) {
+      for (const x of tokensIn(old)) this.removed.add(x);
+      await c.adapter.write(p, this.payload(p, t));
+      return `overwrite ${p} ${t}`;
+    }
+    const lines = new TextDecoder().decode(old).split('\n');
+    const tokenLines = lines.map((l, i) => (/^<<s/.test(l) ? i : -1)).filter((i) => i >= 0);
+    let what: string;
+    if (replace && tokenLines.length > 0) {
+      const i = this.rnd.pick(tokenLines);
+      this.removed.add(lines[i]!);
+      lines[i] = t;
+      what = `replace-line ${p} ${t}`;
+    } else {
+      const at = this.rnd.int(lines.length);
+      lines.splice(at, 0, t);
+      what = `insert ${p}@${at} ${t}`;
+    }
+    await c.adapter.write(p, enc.encode(lines.join('\n')));
+    return what;
+  }
+
+  /** Restores entry on c; false (and a log line) when the restore refuses for a reason the harness expects. */
+  private async tryRestore(c: SimClient, entry: Parameters<typeof restore>[4], step: number, what: string): Promise<boolean> {
+    try {
+      await restore(c.api, c.ring, c.adapter, c.state, entry);
+      return true;
+    } catch (err) {
+      if (!isExpectedRestoreError(err)) throw err;
+      this.log.push(`${step} ${c.name} ${what} refused: ${(err as Error).name}`);
+      return false;
+    }
+  }
+
+  async opCreate({ c, ci, did }: OpEnv): Promise<void> {
+    const free = await this.freeAmong(c, this.universe);
+    if (free.length === 0) return;
+    const p = this.rnd.pick(free);
+    const t = this.token(ci);
+    await c.adapter.write(p, this.payload(p, t));
+    did(`create ${p} ${t}`);
+  }
+
+  async opEdit({ c, ci, existing, did }: OpEnv): Promise<void> {
+    if (existing.length === 0) return;
+    const p = this.rnd.pick(existing);
+    did(await this.userEdit(c, ci, p, (await c.adapter.read(p))!, this.rnd.float() < 0.3));
+  }
+
+  /**
+   * The user saves p right after the engine read it in a cycle, so the
+   * engine carries on with content that is already out of date. Half
+   * the time p was edited just before (so the push reads it); else
+   * only a pull, an apply or a reconcile in this cycle reads it.
+   */
+  async opEditMidCycle({ step, c, ci, existing, did }: OpEnv): Promise<void> {
+    if (existing.length === 0) return;
+    const p = this.rnd.pick(existing);
+    const replace = this.rnd.float() < 0.5;
+    if (this.rnd.float() < 0.5) this.log.push(`${step} ${c.name} ${await this.userEdit(c, ci, p, (await c.adapter.read(p))!, false)} (before the cycle)`);
+    const adapter = c.adapter;
+    const read = adapter.read;
+    const fold = (q: string) => (adapter.caseInsensitive ? caseFold(q) : q);
+    let edited: string | null = null;
+    adapter.read = async (path: string) => {
+      const data = await read.call(adapter, path);
+      if (edited === null && data !== null && fold(path) === fold(p)) edited = await this.userEdit(c, ci, path, data, replace);
+      return data;
+    };
+    try {
+      await c.engine.runCycle();
+    } finally {
+      adapter.read = read;
+    }
+    if (edited === null) did(`edit of ${p} during a cycle: the cycle did not read it`, false);
+    else did(`${edited} (during a cycle, right after the engine read it)`);
+  }
+
+  async opRename({ c, existing, did }: OpEnv): Promise<void> {
+    // Renames keep the kind (text or binary), so token checks stay meaningful.
+    if (existing.length === 0) return;
+    const src = this.rnd.pick(existing);
+    const free = await this.freeAmong(c, this.universe.filter((p) => isBinary(p) === isBinary(src)));
+    if (free.length === 0) return;
+    const dst = this.rnd.pick(free);
+    this.noteRemoval(src);
+    await c.adapter.rename(src, dst);
+    did(`rename ${src} -> ${dst}`);
+  }
+
+  async opCaseRename({ c, existing, did }: OpEnv): Promise<void> {
+    if (!this.caseOps || existing.length === 0) return;
+    const src = this.rnd.pick(existing);
+    // On a case-insensitive device only the file name's case can change
+    // (the folder keeps its name); on a case-sensitive one the folder's
+    // case can too, which moves the file to another folder.
+    const dst = !c.adapter.caseInsensitive && src.includes('/') && this.rnd.float() < 0.5 ? folderCaseVariant(src) : caseVariant(src);
+    if (dst === src) return;
+    // On a case-sensitive device the new name must be free; on a case-insensitive one it is the same file.
+    if (!c.adapter.caseInsensitive && !(await this.placeFree(c, dst))) return;
+    this.noteRemoval(src);
+    if (CONFLICT_COPY_PATTERN.test(src)) this.renamedCopies.add(dst);
+    await c.adapter.rename(src, dst);
+    did(`case-rename ${src} -> ${dst}`);
+  }
+
+  async opDelete({ c, existing, did }: OpEnv): Promise<void> {
+    if (existing.length === 0) return;
+    const p = this.rnd.pick(existing);
+    for (const x of tokensIn((await c.adapter.read(p))!)) this.removed.add(x);
+    this.noteRemoval(p);
+    await c.adapter.remove(p);
+    did(`delete ${p}`);
+  }
+
+  async opNetwork({ c, did }: OpEnv): Promise<void> {
+    c.net.setOnline(!c.net.online);
+    did(c.net.online ? 'online' : 'offline');
+  }
+
+  async opLoseCommit({ c, did }: OpEnv): Promise<void> {
+    this.armedLosses.push(c.net.loseNextResponse('POST', '/commit'));
+    did('will lose a commit response', false);
+  }
+
+  /** The commit reaches the server, its answer does not, and the app restarts before it can find out. */
+  async opCrashAfterCommit({ c, did }: OpEnv): Promise<void> {
+    const lost = c.net.loseNextResponse('POST', '/commit');
+    await c.engine.runCycle();
+    await c.restart();
+    did(lost.fired ? 'crash after commit' : 'crash after a cycle that committed nothing', lost.fired);
+  }
+
+  async opRestart({ c, did }: OpEnv): Promise<void> {
+    await c.restart();
+    did('restart');
+  }
+
+  async opHistoryRestore({ step, c, existing, did }: OpEnv): Promise<void> {
+    if (!c.net.online || existing.length === 0) return;
+    const p = this.rnd.pick(existing);
+    const history = await unlessNetworkFails(() => fileHistory(c.api, c.ring, p));
+    if (history === null) {
+      this.log.push(`${step} ${c.name} history of ${p} not loaded: network error`);
+      return;
+    }
+    const older = history.slice(1).filter((e) => !e.version.deleted && e.meta);
+    if (older.length === 0) return;
+    const entry = this.rnd.pick(older);
+    const before = tokensIn((await c.adapter.read(p)) ?? new Uint8Array(0));
+    if (!(await this.tryRestore(c, entry, step, `history restore of ${p}`))) return;
+    await this.noteRemovedTokens(c, p, before);
+    did(`restore ${p} to ${entry.versionId.slice(0, 8)}`);
+  }
+
+  async opTrashRestore({ step, c, did }: OpEnv): Promise<void> {
+    if (!c.net.online) return;
+    const trash = await unlessNetworkFails(() => listTrash(c.api, c.ring));
+    if (trash === null) {
+      this.log.push(`${step} ${c.name} trash not loaded: network error`);
+      return;
+    }
+    if (trash.length === 0) return;
+    const entry = this.rnd.pick(trash);
+    const p = entry.meta?.path;
+    const before = p ? tokensIn((await c.adapter.read(p)) ?? new Uint8Array(0)) : [];
+    if (!(await this.tryRestore(c, entry, step, `trash restore of ${p ?? '?'}`))) return;
+    if (p) await this.noteRemovedTokens(c, p, before);
+    did(`restore ${p ?? '?'} from the trash`);
+  }
+
+  async opIgnore({ c, did }: OpEnv): Promise<void> {
+    await c.setIgnore(c.ignoreGlobs.length > 0 ? [] : ['Scratch/']);
+    did(c.ignoreGlobs.length > 0 ? 'ignore Scratch/' : 'stop ignoring');
+  }
+
+  async opBackup({ did }: OpEnv): Promise<void> {
+    this.backup = await this.srv.snapshot();
+    did('backup of the server');
+  }
+
+  async opHotBackup({ did }: OpEnv): Promise<void> {
+    this.backup = await this.srv.hotSnapshot();
+    did('hot backup of the running server');
+  }
+
+  async opRestoreBackup({ did }: OpEnv): Promise<void> {
+    if (this.backup === null) return;
+    await this.srv.restore(this.backup);
+    did('restore of the server from its backup');
+  }
+
+  async opMaintenance({ did }: OpEnv): Promise<void> {
+    this.serverAgeMs += (12 + this.rnd.int(37)) * HOUR;
+    const out = await this.srv.maintenance(new Date(Date.now() + this.serverAgeMs));
+    did(`maintenance ${Math.round(this.serverAgeMs / HOUR)} h on: ${out.trim().replace(/^maintenance as of \S+: /, '')}`, maintenanceChanged(out));
+  }
+
+  async opSync({ c, did }: OpEnv): Promise<void> {
+    const commitsBefore = c.net.count('POST', '/commit');
+    const eventsBefore = c.events.length;
+    await c.engine.runCycle();
+    const applied = c.events.slice(eventsBefore).some((e) => e.type === 'remote-change' || e.type === 'conflict' || e.type === 'merged' || e.type === 'notice');
+    const changed = applied || c.net.count('POST', '/commit') > commitsBefore;
+    did(changed ? 'sync' : 'sync (nothing to do)', changed);
+  }
+}
+
+export async function runSeed(srv: TestServer, o: SeedOptions): Promise<SeedReport> {
+  const run = new SeedRun(srv, o);
+  await run.createUser();
   // Clients are stopped and their state closed however the seed ends, so a
   // failing seed does not leave engines running into the next one.
   let ok = false;
   try {
-    for (let i = 0; i < n; i++) {
-      clients.push(await makeClient(srv, user, {
-        name: `dev${i}`, vault: i === 0 ? 'create' : clients[0]!.vaultId,
-        random: seededRandom(o.seed * 1000 + i + 1), clock,
-        caseInsensitive: fleet === 'insensitive' || (fleet === 'mixed' && i === n - 1),
-        coarseMtime: coarse && i === 1,
-      }));
-    }
-
-    const log: string[] = [];
-    const ops: Record<string, number> = {};
-    const effects: Record<string, number> = {};
-    /** Armed lost commit responses (lose-commit), counted as effects at the end once they fired. */
-    const armedLosses: LostResponse[] = [];
-    const written = new Set<string>();
-    const removed = new Set<string>();
-    let backup: string | null = null;
-    /** How much older than now the server's data is taken to be at the next maintenance pass. */
-    let serverAgeMs = 0;
-    let tokenN = 0;
-    const token = (c: number) => {
-      // Fixed width, so replacing one token with another keeps a file's length.
-      const t = `<<s${o.seed}.c${c}.t${String(tokenN++).padStart(4, '0')}>>`;
-      written.add(t);
-      return t;
-    };
-    // Copies the harness itself renamed (a case-only rename of a copy): the copy keeps its name pattern but has no event under the new name.
-    const renamedCopies = new Set<string>();
-    // Every copy an event reported (conflict, or a collision notice naming it), the copies on the
-    // devices after every step, and the copy names the harness deleted or renamed away.
-    const foldName = (p: string) => (fleet === 'sensitive' ? p : caseFold(p));
-    const copies = new CopyTracker(foldName);
-    const eventsRead = clients.map(() => 0);
-    const collectCopies = (step: number) => {
-      clients.forEach((c, i) => {
-        for (const e of c.events.slice(eventsRead[i])) {
-          if (e.type === 'conflict') copies.report({ path: e.conflictPath, device: c.name, step, kind: 'conflict' });
-          else if (e.type === 'notice' && e.conflictPath !== undefined) copies.report({ path: e.conflictPath, device: c.name, step, kind: 'collision' });
-        }
-        eventsRead[i] = c.events.length;
-      });
-    };
-    // The server's view, past every device's simulated network (which may be offline or losing responses).
-    const observer = apiFor(clients[0]!.session, { fetch: fetchTransport });
-    const liveOnServer = async (paths: string[]): Promise<boolean> => {
-      const ids = new Set<string>();
-      for (const p of paths) ids.add(toHex(await fileIdFor(clients[0]!.ring.namingKey, p)));
-      return (await liveHeads(observer, clients[0]!.vaultId)).some((id) => ids.has(id));
-    };
-    const scanCopies = async (step: number) => {
-      const onDevices: string[] = [];
-      for (const c of clients) for (const p of await c.adapter.list()) if (CONFLICT_COPY_PATTERN.test(p)) onDevices.push(p);
-      await copies.scan(step, onDevices, liveOnServer);
-    };
-    let currentStep = 0;
-    const noteRemoval = (p: string) => {
-      if (CONFLICT_COPY_PATTERN.test(p)) copies.removed(p, currentStep);
-    };
-
-    /** A new file can be created at p here: nothing there, no folder with files at p, no file where a folder must be. */
-    const placeFree = async (c: SimClient, p: string): Promise<boolean> => {
-      if ((await c.adapter.stat(p)) || (await c.adapter.hasFolder(p))) return false;
-      const parts = p.split('/');
-      for (let i = 1; i < parts.length; i++) if (await c.adapter.stat(parts.slice(0, i).join('/'))) return false;
-      return true;
-    };
-    const freeAmong = async (c: SimClient, candidates: readonly string[]) => {
-      const out: string[] = [];
-      for (const p of candidates) if (await placeFree(c, p)) out.push(p);
-      return out;
-    };
-    const payload = (p: string, t: string): Uint8Array => {
-      if (p.toLowerCase().endsWith(BIG_PATH)) {
-        // The first chunk is the same in every version (so the server has it already) unless the
-        // write also touches it; the token that tells versions apart is in the last chunk.
-        const data = new Uint8Array(CHUNK_SIZE + 4096).fill(0x41);
-        const tb = enc.encode(t);
-        data.set(tb, data.length - tb.length - 8);
-        if (rnd.float() < 0.4) data.set(tb, 16);
-        return data;
-      }
-      return isBinary(p) ? new Uint8Array([...rnd.bytes(8), ...enc.encode(t), ...rnd.bytes(8)]) : enc.encode(`# ${p}\n${t}\n`);
-    };
-    const localFiles = async (c: SimClient) => (await c.adapter.list()).filter((p) => !p.startsWith('.'));
-    /** Tokens that were in path (before) and are not any more: removed on purpose. */
-    const noteRemovedTokens = async (c: SimClient, p: string, before: readonly string[]) => {
-      const after = new Set(tokensIn((await c.adapter.read(p)) ?? new Uint8Array(0)));
-      for (const t of before) if (!after.has(t)) removed.add(t);
-    };
-    /**
-     * A user edit of p (whose content is old) on device ci: a binary file is
-     * overwritten (same length: tokens have a fixed width); a text file gets a
-     * token line inserted, or with replace one of its token lines replaced,
-     * which keeps its length.
-     */
-    const userEdit = async (c: SimClient, ci: number, p: string, old: Uint8Array, replace: boolean): Promise<string> => {
-      const t = token(ci);
-      if (isBinary(p)) {
-        for (const x of tokensIn(old)) removed.add(x);
-        await c.adapter.write(p, payload(p, t));
-        return `overwrite ${p} ${t}`;
-      }
-      const lines = new TextDecoder().decode(old).split('\n');
-      const tokenLines = lines.map((l, i) => (/^<<s/.test(l) ? i : -1)).filter((i) => i >= 0);
-      let what: string;
-      if (replace && tokenLines.length > 0) {
-        const i = rnd.pick(tokenLines);
-        removed.add(lines[i]!);
-        lines[i] = t;
-        what = `replace-line ${p} ${t}`;
-      } else {
-        const at = rnd.int(lines.length);
-        lines.splice(at, 0, t);
-        what = `insert ${p}@${at} ${t}`;
-      }
-      await c.adapter.write(p, enc.encode(lines.join('\n')));
-      return what;
-    };
-
-    for (let step = 0; step < steps; step++) {
-      currentStep = step;
-      clock.advance(rnd.int(120_000));
-      const ci = rnd.int(n);
-      const c = clients[ci]!;
-      const existing = await localFiles(c);
-      const roll = rnd.float();
-      let acc = 0;
-      let op = 'sync';
-      for (const [name, weight] of OPS) {
-        acc += weight;
-        if (roll < acc) {
-          op = name;
-          break;
-        }
-      }
-      /** Records the operation as run, and as an effect unless changed is false. */
-      const did = (what: string, changed = true) => {
-        ops[op] = (ops[op] ?? 0) + 1;
-        if (changed) effects[op] = (effects[op] ?? 0) + 1;
-        log.push(`${step} ${c.name} ${what}`);
-      };
-
-      switch (op) {
-        case 'create': {
-          const free = await freeAmong(c, universe);
-          if (free.length === 0) break;
-          const p = rnd.pick(free);
-          const t = token(ci);
-          await c.adapter.write(p, payload(p, t));
-          did(`create ${p} ${t}`);
-          break;
-        }
-        case 'edit': {
-          if (existing.length === 0) break;
-          const p = rnd.pick(existing);
-          did(await userEdit(c, ci, p, (await c.adapter.read(p))!, rnd.float() < 0.3));
-          break;
-        }
-        case 'edit-mid-cycle': {
-          // The user saves p right after the engine read it in a cycle, so the
-          // engine carries on with content that is already out of date. Half
-          // the time p was edited just before (so the push reads it); else
-          // only a pull, an apply or a reconcile in this cycle reads it.
-          if (existing.length === 0) break;
-          const p = rnd.pick(existing);
-          const replace = rnd.float() < 0.5;
-          if (rnd.float() < 0.5) log.push(`${step} ${c.name} ${await userEdit(c, ci, p, (await c.adapter.read(p))!, false)} (before the cycle)`);
-          const adapter = c.adapter;
-          const read = adapter.read;
-          const fold = (q: string) => (adapter.caseInsensitive ? caseFold(q) : q);
-          let edited: string | null = null;
-          adapter.read = async (path: string) => {
-            const data = await read.call(adapter, path);
-            if (edited === null && data !== null && fold(path) === fold(p)) edited = await userEdit(c, ci, path, data, replace);
-            return data;
-          };
-          try {
-            await c.engine.runCycle();
-          } finally {
-            adapter.read = read;
-          }
-          if (edited === null) did(`edit of ${p} during a cycle: the cycle did not read it`, false);
-          else did(`${edited} (during a cycle, right after the engine read it)`);
-          break;
-        }
-        case 'rename': {
-          // Renames keep the kind (text or binary), so token checks stay meaningful.
-          if (existing.length === 0) break;
-          const src = rnd.pick(existing);
-          const free = await freeAmong(c, universe.filter((p) => isBinary(p) === isBinary(src)));
-          if (free.length === 0) break;
-          const dst = rnd.pick(free);
-          noteRemoval(src);
-          await c.adapter.rename(src, dst);
-          did(`rename ${src} -> ${dst}`);
-          break;
-        }
-        case 'case-rename': {
-          if (!caseOps || existing.length === 0) break;
-          const src = rnd.pick(existing);
-          // On a case-insensitive device only the file name's case can change
-          // (the folder keeps its name); on a case-sensitive one the folder's
-          // case can too, which moves the file to another folder.
-          const dst = !c.adapter.caseInsensitive && src.includes('/') && rnd.float() < 0.5 ? folderCaseVariant(src) : caseVariant(src);
-          if (dst === src) break;
-          // On a case-sensitive device the new name must be free; on a case-insensitive one it is the same file.
-          if (!c.adapter.caseInsensitive && !(await placeFree(c, dst))) break;
-          noteRemoval(src);
-          if (CONFLICT_COPY_PATTERN.test(src)) renamedCopies.add(dst);
-          await c.adapter.rename(src, dst);
-          did(`case-rename ${src} -> ${dst}`);
-          break;
-        }
-        case 'delete': {
-          if (existing.length === 0) break;
-          const p = rnd.pick(existing);
-          for (const x of tokensIn((await c.adapter.read(p))!)) removed.add(x);
-          noteRemoval(p);
-          await c.adapter.remove(p);
-          did(`delete ${p}`);
-          break;
-        }
-        case 'network':
-          c.net.setOnline(!c.net.online);
-          did(c.net.online ? 'online' : 'offline');
-          break;
-        case 'lose-commit':
-          armedLosses.push(c.net.loseNextResponse('POST', '/commit'));
-          did('will lose a commit response', false);
-          break;
-        case 'crash-after-commit': {
-          // The commit reaches the server, its answer does not, and the app restarts before it can find out.
-          const lost = c.net.loseNextResponse('POST', '/commit');
-          await c.engine.runCycle();
-          await c.restart();
-          did(lost.fired ? 'crash after commit' : 'crash after a cycle that committed nothing', lost.fired);
-          break;
-        }
-        case 'restart':
-          await c.restart();
-          did('restart');
-          break;
-        case 'history-restore': {
-          if (!c.net.online || existing.length === 0) break;
-          const p = rnd.pick(existing);
-          const history = await unlessNetworkFails(() => fileHistory(c.api, c.ring, p));
-          if (history === null) {
-            log.push(`${step} ${c.name} history of ${p} not loaded: network error`);
-            break;
-          }
-          const older = history.slice(1).filter((e) => !e.version.deleted && e.meta);
-          if (older.length === 0) break;
-          const entry = rnd.pick(older);
-          const before = tokensIn((await c.adapter.read(p)) ?? new Uint8Array(0));
-          try {
-            await restore(c.api, c.ring, c.adapter, c.state, entry);
-          } catch (err) {
-            if (!isExpectedRestoreError(err)) throw err;
-            log.push(`${step} ${c.name} history restore of ${p} refused: ${(err as Error).name}`);
-            break;
-          }
-          await noteRemovedTokens(c, p, before);
-          did(`restore ${p} to ${entry.versionId.slice(0, 8)}`);
-          break;
-        }
-        case 'trash-restore': {
-          if (!c.net.online) break;
-          const trash = await unlessNetworkFails(() => listTrash(c.api, c.ring));
-          if (trash === null) {
-            log.push(`${step} ${c.name} trash not loaded: network error`);
-            break;
-          }
-          if (trash.length === 0) break;
-          const entry = rnd.pick(trash);
-          const p = entry.meta?.path;
-          const before = p ? tokensIn((await c.adapter.read(p)) ?? new Uint8Array(0)) : [];
-          try {
-            await restore(c.api, c.ring, c.adapter, c.state, entry);
-          } catch (err) {
-            if (!isExpectedRestoreError(err)) throw err;
-            log.push(`${step} ${c.name} trash restore of ${p ?? '?'} refused: ${(err as Error).name}`);
-            break;
-          }
-          if (p) await noteRemovedTokens(c, p, before);
-          did(`restore ${p ?? '?'} from the trash`);
-          break;
-        }
-        case 'ignore':
-          await c.setIgnore(c.ignoreGlobs.length > 0 ? [] : ['Scratch/']);
-          did(c.ignoreGlobs.length > 0 ? 'ignore Scratch/' : 'stop ignoring');
-          break;
-        case 'backup':
-          backup = await srv.snapshot();
-          did('backup of the server');
-          break;
-        case 'hot-backup':
-          backup = await srv.hotSnapshot();
-          did('hot backup of the running server');
-          break;
-        case 'restore-backup':
-          if (backup === null) break;
-          await srv.restore(backup);
-          did('restore of the server from its backup');
-          break;
-        case 'maintenance': {
-          serverAgeMs += (12 + rnd.int(37)) * HOUR;
-          const out = await srv.maintenance(new Date(Date.now() + serverAgeMs));
-          did(`maintenance ${Math.round(serverAgeMs / HOUR)} h on: ${out.trim().replace(/^maintenance as of \S+: /, '')}`, maintenanceChanged(out));
-          break;
-        }
-        default: {
-          const commitsBefore = c.net.count('POST', '/commit');
-          const eventsBefore = c.events.length;
-          await c.engine.runCycle();
-          const applied = c.events.slice(eventsBefore).some((e) => e.type === 'remote-change' || e.type === 'conflict' || e.type === 'merged' || e.type === 'notice');
-          const changed = applied || c.net.count('POST', '/commit') > commitsBefore;
-          did(changed ? 'sync' : 'sync (nothing to do)', changed);
-        }
-      }
-      collectCopies(step);
-      await scanCopies(step);
-    }
-
-    for (const c of clients) c.net.setOnline(true);
-    for (const c of clients) if (c.ignoreGlobs.length > 0) await c.setIgnore([]); // everything syncs again
-    await settle(clients, 40);
-    collectCopies(steps);
-    await scanCopies(steps);
-    effects['lose-commit'] = armedLosses.filter((l) => l.fired).length;
-    if (effects['lose-commit'] === 0) delete effects['lose-commit'];
-
-    const snaps = clients.map((c) => c.adapter.snapshot());
-    const first = snaps[0]!;
-    const sorted = (m: Map<string, Uint8Array>) => [...m.entries()].sort(([a], [b]) => (a < b ? -1 : 1));
-    const show = (m: Map<string, Uint8Array>) => sorted(m).map(([p, d]) => `${p} (${d.length} bytes) ${latin1.decode(d.subarray(0, 120)).replace(/\n/g, '\\n')}`).join('\n');
-    const digest = async (m: Map<string, Uint8Array>) => {
-      const out: string[] = [];
-      for (const [p, d] of sorted(m)) out.push(`${p} ${await hashHex(d)}`);
-      return out.join('\n');
-    };
-    /** What every device's state says about the paths on which vaults differ, for a failing seed's message. */
-    const recordsFor = async (paths: Iterable<string>) => {
-      const out: string[] = [];
-      for (const p of paths) {
-        for (const c of clients) {
-          for (const r of await c.state.filesByPath(p)) out.push(`${c.name} ${p}: ${JSON.stringify({ ...r, fileId: r.fileId.slice(0, 8), contentHash: r.contentHash?.slice(0, 8) })}`);
-        }
-      }
-      const serverSeq = (await clients[0]!.api.changes(clients[0]!.vaultId, 0, 1)).vaultSeq;
-      for (const c of clients) out.push(`${c.name}: cursor ${await c.state.getCursor()} anchor ${JSON.stringify(await c.state.getCursorAnchor())} (server seq ${serverSeq})`);
-      return out.join('\n');
-    };
-    const firstDigest = await digest(first);
-    for (let i = 1; i < snaps.length; i++) {
-      if ((await digest(snaps[i]!)) !== firstDigest) {
-        const differing = new Set<string>();
-        for (const p of new Set([...first.keys(), ...snaps[i]!.keys()])) {
-          const a = first.get(p);
-          const b = snaps[i]!.get(p);
-          if (!a || !b || !equalBytes(a, b)) differing.add(p);
-        }
-        throw new Error(`seed ${o.seed} (${label}): ${clients[i]!.name} differs from dev0\n--- dev0\n${show(first)}\n--- ${clients[i]!.name}\n${show(snaps[i]!)}\n--- state of the differing paths\n${await recordsFor(differing)}\n--- log\n${log.join('\n')}`);
-      }
-    }
-    const seqs = await Promise.all(clients.map((c) => c.state.getCursor()));
-    const serverSeq = (await clients[0]!.api.changes(clients[0]!.vaultId, 0, 1)).vaultSeq;
-    if (seqs.some((s) => s !== serverSeq)) throw new Error(`seed ${o.seed} (${label}): cursors ${seqs} != server seq ${serverSeq}\n--- log\n${log.join('\n')}`);
-
-    const present = new Set([...first.values()].flatMap((d) => tokensIn(d)));
-    const lost = [...written].filter((t) => !present.has(t) && !removed.has(t));
-    if (lost.length > 0) throw new Error(`seed ${o.seed} (${label}): lost edits ${lost.join(', ')}\n--- final\n${show(first)}\n--- log\n${log.join('\n')}`);
-
-    // Copies come from merge conflicts (conflict events) and from collisions (notices that name the copy).
-    const finalCopies = [...first.keys()].filter((p) => CONFLICT_COPY_PATTERN.test(p));
-    const reported = new Set(clients.flatMap((c) => c.events.flatMap((e) => {
-      if (e.type === 'conflict') return [e.conflictPath];
-      if (e.type === 'notice' && e.conflictPath !== undefined) return [e.conflictPath];
-      return [];
-    })));
-    const unexplained = finalCopies.filter((p) => !reported.has(p) && !renamedCopies.has(p));
-    if (unexplained.length > 0) throw new Error(`seed ${o.seed} (${label}): conflict copies without an event: ${unexplained.join(', ')}\n--- final\n${show(first)}\n--- log\n${log.join('\n')}`);
-
-    const missingCopies = copies.missing(first.keys());
-    if (missingCopies.length > 0) {
-      const what = missingCopies.map((cp) => `${cp.path} (${cp.kind} copy seen on ${cp.device} at step ${cp.step})`).join(', ');
-      throw new Error(`seed ${o.seed} (${label}): copies reported by an event are gone: ${what}\n--- final\n${show(first)}\n--- log\n${log.join('\n')}`);
-    }
-
-    const server = await serverFiles(clients[0]!.api, clients[0]!.ring);
-    const describeHashes = (m: Map<string, string>) => [...m.entries()].sort(([a], [b]) => (a < b ? -1 : 1)).map(([p, h]) => `${p} ${h}`).join('\n');
-    for (let i = 0; i < snaps.length; i++) {
-      const local = new Map<string, string>();
-      for (const [p, d] of snaps[i]!) local.set(p, await hashHex(d));
-      if (describeHashes(local) !== describeHashes(server)) {
-        throw new Error(`seed ${o.seed} (${label}): ${clients[i]!.name} differs from the server's live heads\n--- server\n${describeHashes(server)}\n--- ${clients[i]!.name}\n${describeHashes(local)}\n--- log\n${log.join('\n')}`);
-      }
-    }
-
+    await run.addClients();
+    await run.play();
+    await run.finish();
+    const { files, conflictCopies } = await verifyConvergence(run.outcome());
     ok = true;
-    return { seed: o.seed, fleet, coarseMtime: coarse, files: first.size, conflictCopies: finalCopies.length, tokens: written.size, ops, effects, log };
+    return run.report(files, conflictCopies);
   } finally {
-    let stopError: unknown = null;
-    for (const c of clients) {
-      try {
-        await c.engine.stop();
-      } catch (err) {
-        stopError ??= err;
-      } finally {
-        c.state.close();
-      }
-    }
+    const stopError = await stopClients(run.clients);
     if (ok && stopError) throw stopError;
   }
 }
+
+/** What the end-of-seed checks look at. */
+interface Outcome {
+  seed: number;
+  label: string;
+  clients: SimClient[];
+  log: string[];
+  written: ReadonlySet<string>;
+  removed: ReadonlySet<string>;
+  renamedCopies: ReadonlySet<string>;
+  copies: CopyTracker;
+}
+
+type Files = Map<string, Uint8Array>;
+
+const sortedByPath = <T>(m: Map<string, T>): Array<[string, T]> => [...m.entries()].sort(([a], [b]) => (a < b ? -1 : 1));
+const showFiles = (m: Files): string => sortedByPath(m).map(([p, d]) => `${p} (${d.length} bytes) ${latin1.decode(d.subarray(0, 120)).replace(/\n/g, '\\n')}`).join('\n');
+const describeHashes = (m: Map<string, string>): string => sortedByPath(m).map(([p, h]) => `${p} ${h}`).join('\n');
+
+async function digestOf(m: Files): Promise<string> {
+  const out: string[] = [];
+  for (const [p, d] of sortedByPath(m)) out.push(`${p} ${await hashHex(d)}`);
+  return out.join('\n');
+}
+
+/** What every device's state says about the paths on which vaults differ, for a failing seed's message. */
+async function recordsFor(clients: SimClient[], paths: Iterable<string>): Promise<string> {
+  const out: string[] = [];
+  for (const p of paths) {
+    for (const c of clients) {
+      for (const r of await c.state.filesByPath(p)) out.push(`${c.name} ${p}: ${JSON.stringify({ ...r, fileId: r.fileId.slice(0, 8), contentHash: r.contentHash?.slice(0, 8) })}`);
+    }
+  }
+  const serverSeq = (await clients[0]!.api.changes(clients[0]!.vaultId, 0, 1)).vaultSeq;
+  for (const c of clients) out.push(`${c.name}: cursor ${await c.state.getCursor()} anchor ${JSON.stringify(await c.state.getCursorAnchor())} (server seq ${serverSeq})`);
+  return out.join('\n');
+}
+
+/** The seed's failure: its number and fleet, then the message. */
+const failure = (r: Outcome, message: string): Error => new Error(`seed ${r.seed} (${r.label}): ${message}`);
+const logSection = (r: Outcome): string => `\n--- log\n${r.log.join('\n')}`;
+
+/** Every device must end with the first device's vault, byte for byte. */
+async function checkDevicesAgree(r: Outcome, snaps: Files[]): Promise<void> {
+  const first = snaps[0]!;
+  const firstDigest = await digestOf(first);
+  for (let i = 1; i < snaps.length; i++) {
+    if ((await digestOf(snaps[i]!)) === firstDigest) continue;
+    const differing = new Set<string>();
+    for (const p of new Set([...first.keys(), ...snaps[i]!.keys()])) {
+      const a = first.get(p);
+      const b = snaps[i]!.get(p);
+      if (!a || !b || !equalBytes(a, b)) differing.add(p);
+    }
+    throw failure(r, `${r.clients[i]!.name} differs from dev0\n--- dev0\n${showFiles(first)}\n--- ${r.clients[i]!.name}\n${showFiles(snaps[i]!)}\n--- state of the differing paths\n${await recordsFor(r.clients, differing)}${logSection(r)}`);
+  }
+}
+
+/** Every device's cursor must be at the server's sequence. */
+async function checkCursors(r: Outcome): Promise<void> {
+  const seqs = await Promise.all(r.clients.map((c) => c.state.getCursor()));
+  const serverSeq = (await r.clients[0]!.api.changes(r.clients[0]!.vaultId, 0, 1)).vaultSeq;
+  if (seqs.some((s) => s !== serverSeq)) throw failure(r, `cursors ${seqs} != server seq ${serverSeq}${logSection(r)}`);
+}
+
+/** Every token written and not removed on purpose must be in the final vault. */
+function checkNoLostEdits(r: Outcome, first: Files): void {
+  const present = new Set([...first.values()].flatMap((d) => tokensIn(d)));
+  const lost = [...r.written].filter((t) => !present.has(t) && !r.removed.has(t));
+  if (lost.length > 0) throw failure(r, `lost edits ${lost.join(', ')}\n--- final\n${showFiles(first)}${logSection(r)}`);
+}
+
+/** Conflict copies must come from events, and copies an event reported must still be there. Returns the copies in the final vault. */
+function checkCopies(r: Outcome, first: Files): string[] {
+  // Copies come from merge conflicts (conflict events) and from collisions (notices that name the copy).
+  const finalCopies = [...first.keys()].filter((p) => CONFLICT_COPY_PATTERN.test(p));
+  const reported = new Set(r.clients.flatMap((c) => c.events.flatMap((e) => {
+    if (e.type === 'conflict') return [e.conflictPath];
+    if (e.type === 'notice' && e.conflictPath !== undefined) return [e.conflictPath];
+    return [];
+  })));
+  const unexplained = finalCopies.filter((p) => !reported.has(p) && !r.renamedCopies.has(p));
+  if (unexplained.length > 0) throw failure(r, `conflict copies without an event: ${unexplained.join(', ')}\n--- final\n${showFiles(first)}${logSection(r)}`);
+  const missingCopies = r.copies.missing(first.keys());
+  if (missingCopies.length > 0) {
+    const what = missingCopies.map((cp) => `${cp.path} (${cp.kind} copy seen on ${cp.device} at step ${cp.step})`).join(', ');
+    throw failure(r, `copies reported by an event are gone: ${what}\n--- final\n${showFiles(first)}${logSection(r)}`);
+  }
+  return finalCopies;
+}
+
+/** Every device's vault must be the server's live heads: the same paths and content hashes. */
+async function checkMatchesServer(r: Outcome, snaps: Files[]): Promise<void> {
+  const server = await serverFiles(r.clients[0]!.api, r.clients[0]!.ring);
+  for (let i = 0; i < snaps.length; i++) {
+    const local = new Map<string, string>();
+    for (const [p, d] of snaps[i]!) local.set(p, await hashHex(d));
+    if (describeHashes(local) !== describeHashes(server)) {
+      throw failure(r, `${r.clients[i]!.name} differs from the server's live heads\n--- server\n${describeHashes(server)}\n--- ${r.clients[i]!.name}\n${describeHashes(local)}${logSection(r)}`);
+    }
+  }
+}
+
+/** The end-of-seed checks, in order; the settled vault's file count and conflict copies. */
+async function verifyConvergence(r: Outcome): Promise<{ files: number; conflictCopies: number }> {
+  const snaps = r.clients.map((c) => c.adapter.snapshot());
+  const first = snaps[0]!;
+  await checkDevicesAgree(r, snaps);
+  await checkCursors(r);
+  checkNoLostEdits(r, first);
+  const finalCopies = checkCopies(r, first);
+  await checkMatchesServer(r, snaps);
+  return { files: first.size, conflictCopies: finalCopies.length };
+}
+
 
 /**
  * The file ids (hex) of the server's live heads. A pooled connection to a
