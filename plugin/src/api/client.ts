@@ -113,6 +113,17 @@ function serverError(body: ArrayBuffer): { code: ErrorCode; message: string | un
   }
 }
 
+/**
+ * The code and message of an error response. Only a protobuf Error with a
+ * code is the obsync server speaking; a body that is cut off (null), empty or
+ * something else keeps the status-derived code and text.
+ */
+function errorFields(resp: HttpResponse, body: ArrayBuffer | null): { code: ErrorCode; message: string } {
+  const isProto = (resp.headers.get('Content-Type') ?? '').startsWith(PROTO);
+  const sent = body !== null && isProto ? serverError(body) : null;
+  return { code: sent?.code ?? statusCode(resp.status), message: sent?.message ?? `HTTP ${resp.status}` };
+}
+
 /** A 64-bit field as a number; a value beyond 2^53 - 1 is a malformed response. */
 function num(v: bigint, what: string): number {
   try {
@@ -189,10 +200,8 @@ export class ApiClient {
     if (resp.status === 429 && retryAfterMs !== undefined) this.gate.block(retryAfterMs);
     // Always read the body, so the connection is released.
     const body = await resp.arrayBuffer().catch(() => null);
-    // Only a protobuf Error with a code is the obsync server speaking; a
-    // body that is cut off, empty or something else keeps the status-derived code.
-    const sent = body !== null && (resp.headers.get('Content-Type') ?? '').startsWith(PROTO) ? serverError(body) : null;
-    return new ApiError(sent?.code ?? statusCode(resp.status), sent?.message ?? `HTTP ${resp.status}`, resp.status, retryAfterMs);
+    const { code, message } = errorFields(resp, body);
+    return new ApiError(code, message, resp.status, retryAfterMs);
   }
 
   private async body(resp: HttpResponse, what: string): Promise<Uint8Array> {
