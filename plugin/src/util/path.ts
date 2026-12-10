@@ -42,17 +42,20 @@ export function normalizePath(path: string): string {
   if (p === '') throw new InvalidPathError(path, 'empty');
   if (p.startsWith('/')) throw new InvalidPathError(path, 'must be vault-relative');
   if (p.endsWith('/')) throw new InvalidPathError(path, 'names a folder');
-  for (const seg of p.split('/')) {
-    if (seg === '' || seg === '.' || seg === '..') throw new InvalidPathError(path, `bad segment ${JSON.stringify(seg)}`);
-    const alias = windowsAlias(seg);
-    if (alias) throw new InvalidPathError(path, `${JSON.stringify(seg)} ${alias}`);
-  }
+  for (const seg of p.split('/')) checkSegment(path, seg);
   if (hasControlCharacter(p)) throw new InvalidPathError(path, 'contains a control character');
   // UTF-8 encoding would turn a lone surrogate into U+FFFD, so two different
   // names could share a file_id. (String.prototype.isWellFormed is ES2024,
   // newer than this package's lib target.)
   if (/\p{Cs}/u.test(p)) throw new InvalidPathError(path, 'contains an unpaired surrogate');
   return p;
+}
+
+/** Throws InvalidPathError for path when its segment seg is empty, relative or another name for a file. */
+function checkSegment(path: string, seg: string): void {
+  if (seg === '' || seg === '.' || seg === '..') throw new InvalidPathError(path, `bad segment ${JSON.stringify(seg)}`);
+  const alias = windowsAlias(seg);
+  if (alias) throw new InvalidPathError(path, `${JSON.stringify(seg)} ${alias}`);
 }
 
 /** Splits "dir/name.ext" into ["dir/", "name", ".ext"]; dotfiles have no extension. */

@@ -53,23 +53,28 @@ function isPluginFolderName(id: string): boolean {
 export function configPolicy(path: string, configDir: string, policy: SettingsSyncPolicy, ownPluginFolders: readonly string[] = []): 'sync' | 'skip' {
   if (!policy.enabled) return 'skip';
   const dir = configDir.replace(/^\/+|\/+$/g, '');
-  if (dir === '') return 'skip';
-  try {
-    if (normalizePath(path) !== path) return 'skip';
-  } catch {
-    return 'skip';
-  }
-  if (!path.startsWith(`${dir}/`)) return 'skip';
+  if (dir === '' || !isNormalized(path) || !path.startsWith(`${dir}/`)) return 'skip';
   const rest = path.slice(dir.length + 1).split('/');
+  return restSyncs(rest, policy, ownPluginFolders) ? 'sync' : 'skip';
+}
+
+/** Whether normalizePath accepts path and leaves it as it is. */
+function isNormalized(path: string): boolean {
+  try {
+    return normalizePath(path) === path;
+  } catch {
+    return false;
+  }
+}
+
+/** Whether the policy syncs the file at these path segments below the config folder. */
+function restSyncs(rest: string[], policy: SettingsSyncPolicy, ownPluginFolders: readonly string[]): boolean {
   if (rest.length === 1) {
     const name = rest[0]!;
-    return (CORE_SETTINGS_FILES as readonly string[]).includes(name) && policy.core[name as CoreSettingsFile] === true ? 'sync' : 'skip';
+    return (CORE_SETTINGS_FILES as readonly string[]).includes(name) && policy.core[name as CoreSettingsFile] === true;
   }
-  if (rest.length === 3 && rest[0] === 'plugins' && rest[2] === 'data.json') {
-    const id = rest[1]!;
-    return pluginDataSyncs(id, policy, ownPluginFolders) ? 'sync' : 'skip';
-  }
-  return 'skip';
+  if (rest.length === 3 && rest[0] === 'plugins' && rest[2] === 'data.json') return pluginDataSyncs(rest[1]!, policy, ownPluginFolders);
+  return false;
 }
 
 function pluginDataSyncs(id: string, policy: SettingsSyncPolicy, ownPluginFolders: readonly string[]): boolean {
