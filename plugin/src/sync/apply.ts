@@ -142,62 +142,101 @@ export async function applyHead(ctx: SyncContext, head: RemoteVersion, known: re
 async function applyOne(ctx: SyncContext, v: RemoteVersion, fileId: string, prefetched?: Promise<Uint8Array>): Promise<void> {
   const versionId = toHex(v.versionId);
   const stored = await ctx.state.getFile(fileId);
-  if (alreadyApplied(stored, versionId, ctx)) return;
-  // An older version than the one already recorded (a conflict resolution
-  // applied the head before the change log reached it): applying it would
-  // roll the file back. A record whose seq is unknown (0) has no such
-  // guard; every path that resets a record for re-application (a server
-  // rollback, a head the server no longer has) also resets its seq.
-  if (stored?.versionId != null && stored.seq > v.seq) return;
+  if (alreadyApplied(stored, versionId, ctx) || isOlderThanRecord(stored, v)) return;
   const pending = await ctx.state.getPending(fileId);
 
   // This device's own pending commit, which landed although its response
   // was lost: record it as synced (its text becomes the base).
-  if (pending && pending.versionId === versionId) {
+  if (pending?.versionId === versionId) {
     await adoptLanded(ctx, pending, v);
     return;
   }
   // A version built on this device's pending commit also proves that commit
   // landed: merge against it, not the older record.
   const landed = pending && pending.versionId === toHex(v.baseVersionId) ? pending : undefined;
-  const rec: FileRecord | undefined = landed
-    ? {
-      fileId, path: landed.path, versionId: landed.versionId, deleted: landed.deleted, ...deletedVersionOf(landed.deleted, landed.baseVersionId), contentHash: landed.contentHash,
-      size: landed.size, localMtime: -1, hasBase: landed.text !== null, seq: 0,
-    }
-    : stored;
-  const baseText = async (): Promise<string> => (landed ? (landed.text ?? '') : ((await ctx.state.getBase(fileId)) ?? ''));
+  const rec = landed ? landedRecord(fileId, landed) : stored;
 
   const meta = await decryptMeta(ctx.ring, v.epoch, v.fileId, v.versionId, v.encMeta);
   checkConsistent(v, meta);
+  if (await recordWithoutContent(ctx, v, meta, rec, fileId)) return;
+  await applyWithRetries(ctx, v, meta, rec, fileId, landed, prefetched);
+}
+
+/**
+ * Whether v is older than the version already recorded (a conflict
+ * resolution applied the head before the change log reached it): applying it
+ * would roll the file back. A record whose seq is unknown (0) has no such
+ * guard; every path that resets a record for re-application (a server
+ * rollback, a head the server no longer has) also resets its seq.
+ */
+function isOlderThanRecord(stored: FileRecord | undefined, v: RemoteVersion): boolean {
+  return stored?.versionId != null && stored.seq > v.seq;
+}
+
+/** The record as it stood once the pending commit landed (it is not in the record yet). */
+function landedRecord(fileId: string, landed: PendingCommit): FileRecord {
+  return {
+    fileId, path: landed.path, versionId: landed.versionId, deleted: landed.deleted, ...deletedVersionOf(landed.deleted, landed.baseVersionId), contentHash: landed.contentHash,
+    size: landed.size, localMtime: -1, hasBase: landed.text !== null, seq: 0,
+  };
+}
+
+/** The hex content hash of a live version; null for a deletion. */
+function contentHashOf(v: RemoteVersion, meta: FileMeta): string | null {
+  return v.deleted ? null : toHex(meta.contentHash);
+}
+
+/**
+ * Records a version that is not applied to a file: one the ignore rules
+ * match, or one over this device's size limit. Returns whether it did.
+ */
+async function recordWithoutContent(ctx: SyncContext, v: RemoteVersion, meta: FileMeta, rec: FileRecord | undefined, fileId: string): Promise<boolean> {
+  if (ctx.ignore.matches(meta.path)) {
+    await recordIgnored(ctx, v, meta, fileId);
+    return true;
+  }
+  if (v.deleted || v.size <= ctx.maxFileBytes) return false;
+  await recordTooLarge(ctx, v, meta, rec, fileId);
+  return true;
+}
+
+async function recordIgnored(ctx: SyncContext, v: RemoteVersion, meta: FileMeta, fileId: string): Promise<void> {
+  // Outside the only-folders whitelist the real path is not kept either.
+  const kept = ctx.ignore.outside(meta.path) ? OUTSIDE_PATH_PREFIX + fileId : meta.path;
+  await ctx.state.recordSynced(record(fileId, kept, toHex(v.versionId), v, contentHashOf(v, meta), -1, { ignored: true }), null);
+}
+
+async function recordTooLarge(ctx: SyncContext, v: RemoteVersion, meta: FileMeta, rec: FileRecord | undefined, fileId: string): Promise<void> {
   const path = meta.path;
-  const contentHash = v.deleted ? null : toHex(meta.contentHash);
-
-  if (ctx.ignore.matches(path)) {
-    // Outside the only-folders whitelist the real path is not kept either.
-    const kept = ctx.ignore.outside(path) ? OUTSIDE_PATH_PREFIX + fileId : path;
-    await ctx.state.recordSynced(record(fileId, kept, versionId, v, contentHash, -1, { ignored: true }), null);
-    return;
+  const kept = await keepLocalEditBeside(ctx, path, rec);
+  if (kept === false) {
+    // The local file changed while it was being moved: leave the record
+    // as it is; reconcile retries this version.
+    await ctx.state.markDirty(path);
+    throw new Error(`${path} changed while it was being saved as a conflict copy`);
   }
-  if (!v.deleted && v.size > ctx.maxFileBytes) {
-    const kept = await keepLocalEditBeside(ctx, path, rec);
-    if (kept === false) {
-      // The local file changed while it was being moved: leave the record
-      // as it is; reconcile retries this version.
-      await ctx.state.markDirty(path);
-      throw new Error(`${path} changed while it was being saved as a conflict copy`);
-    }
-    await ctx.state.recordSynced(record(fileId, path, versionId, v, contentHash, -1, { tooLarge: true }), null);
-    const also = kept ? `; the local changes were saved as ${kept}` : '';
-    ctx.emit({
-      type: 'notice', code: 'TOO_LARGE', persistent: true, path, reason: 'download', size: v.size, limit: ctx.maxFileBytes, ...(kept ? { conflictPath: kept } : {}),
-      message: `${path} (${v.size} bytes) is larger than this device syncs and was not downloaded${also}`,
-    });
-    return;
-  }
+  await ctx.state.recordSynced(record(fileId, path, toHex(v.versionId), v, contentHashOf(v, meta), -1, { tooLarge: true }), null);
+  const also = kept ? `; the local changes were saved as ${kept}` : '';
+  ctx.emit({
+    type: 'notice', code: 'TOO_LARGE', persistent: true, path, reason: 'download', size: v.size, limit: ctx.maxFileBytes, ...(kept ? { conflictPath: kept } : {}),
+    message: `${path} (${v.size} bytes) is larger than this device syncs and was not downloaded${also}`,
+  });
+}
 
+/** The text the 3-way merge starts from: the landed commit's, or the one stored for the file. */
+function baseTextOf(ctx: SyncContext, fileId: string, landed: PendingCommit | undefined): () => Promise<string> {
+  return async () => (landed ? (landed.text ?? '') : ((await ctx.state.getBase(fileId)) ?? ''));
+}
+
+/** Tries up to five times to apply v; when the local file keeps changing under us, it is marked dirty instead. */
+async function applyWithRetries(
+  ctx: SyncContext, v: RemoteVersion, meta: FileMeta, rec: FileRecord | undefined, fileId: string, landed: PendingCommit | undefined, prefetched?: Promise<Uint8Array>,
+): Promise<void> {
+  const versionId = toHex(v.versionId);
+  const contentHash = contentHashOf(v, meta);
   let content: Uint8Array | null = null;
   const remote = async (): Promise<Uint8Array> => (content ??= await (prefetched ?? downloadContent(ctx.api, ctx.ring, v, meta.contentHash)));
+  const baseText = baseTextOf(ctx, fileId, landed);
 
   for (let attempt = 0; attempt < 5; attempt++) {
     if (await tryApply(ctx, v, meta, rec, fileId, versionId, contentHash, remote, baseText)) return;
@@ -205,7 +244,7 @@ async function applyOne(ctx: SyncContext, v: RemoteVersion, fileId: string, pref
   // The local file changed under us on every attempt: it is being edited.
   // Leave the record as it was; the push of that edit will conflict and
   // bring this version back.
-  await ctx.state.markDirty(path);
+  await ctx.state.markDirty(meta.path);
 }
 
 /**

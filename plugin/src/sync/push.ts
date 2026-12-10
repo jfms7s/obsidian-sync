@@ -5,21 +5,24 @@ import { ApiError, ErrorCode } from '../api/errors';
 import { COMMIT_BATCH_BYTES, MAX_CHUNK_EXISTS_BATCH, MAX_COMMITS_PER_REQUEST } from '../api/limits';
 import type { CommitInput } from '../api/types';
 import { encryptChunk, encryptMeta, fileIdFor } from '../crypto/objects';
-import { epochKeys } from '../crypto/vaultkeys';
+import { epochKeys, type EpochKeys } from '../crypto/vaultkeys';
 import { CommitSchema } from '../gen/obsync/v1/obsync_pb';
-import { deletedVersionOf, type DirtyEntry, type PendingCommit } from '../state/store';
+import { deletedVersionOf, type DirtyEntry, type FileRecord, type PendingCommit } from '../state/store';
 import { fromHex, toHex } from '../util/bytes';
 import { InvalidPathError, normalizePath } from '../util/path';
 import { mapConcurrently } from '../util/pool';
 import { isSyncedHere, readLocal } from './apply';
 import { decodeText, hashHex, prepareContent, splitChunks } from './content';
 import type { SyncContext } from './context';
+import type { EngineEvent } from './events';
 import { holdLargeDeletions, type HoldMemory } from './deletion-hold';
 import { applyKey, clearFailure, isCycleError, isDeferred, pushKey, recordFailure } from './failures';
 import { pull, resolveConflict } from './pull';
 import { forgetServerRemovals, serverRemovals } from './server-removal';
 import { mergeStaleWrite } from './settings-files';
+import type { FileStat } from '../vault/adapter';
 import { isVaultIgnoreFile } from '../vault/ignore';
+import type { LocalFile } from './local';
 
 /** Bounds one push round so memory stays small; the engine runs rounds until nothing is left. */
 export const MAX_FILES_PER_ROUND = 200;
@@ -100,141 +103,209 @@ interface Removals {
   waitForRules: boolean;
 }
 
+/** The result of building an op: the op, null when there is nothing to commit (the entry is cleared), or 'wait'. */
+type BuildResult = Op | null | 'wait';
+
+/** What buildOp knows about the file behind a dirty entry once its path is valid and not skipped. */
+interface Target {
+  path: string;
+  fileIdBytes: Uint8Array;
+  fileId: string;
+  rec: FileRecord | undefined;
+  /** The record when this device has a live version of the file written here. */
+  live: FileRecord | undefined;
+  /** The version a new commit of the file sits on ('' for a create). */
+  base: string;
+}
+
+/** Drops the dirty entry as seen; there is nothing to push for it. */
+async function clearAndSkip(ctx: SyncContext, entry: DirtyEntry): Promise<null> {
+  await ctx.state.clearDirty(entry.path, entry.gen);
+  return null;
+}
+
+/** The normalized path of the entry; null when it is invalid (the user is told and the entry cleared). */
+async function validPath(ctx: SyncContext, entry: DirtyEntry): Promise<string | null> {
+  try {
+    return normalizePath(entry.path);
+  } catch (err) {
+    if (!(err instanceof InvalidPathError)) throw err;
+    ctx.emit({ type: 'notice', code: 'INVALID_PATH', persistent: false, path: entry.path, reason: err.why, message: err.message });
+    return clearAndSkip(ctx, entry);
+  }
+}
+
 /**
  * Builds the op for one dirty entry, or null when there is nothing to
  * commit (the entry is then cleared), or 'wait' when the entry must wait
  * (it stays dirty and is not worked on this round).
  */
-async function buildOp(ctx: SyncContext, entry: DirtyEntry, taken: ReadonlySet<string>, removals: Removals): Promise<Op | null | 'wait'> {
-  const { state, ring } = ctx;
-  let path: string;
-  try {
-    path = normalizePath(entry.path);
-  } catch (err) {
-    if (!(err instanceof InvalidPathError)) throw err;
-    ctx.emit({ type: 'notice', code: 'INVALID_PATH', persistent: false, path: entry.path, reason: err.why, message: err.message });
-    await state.clearDirty(entry.path, entry.gen);
-    return null;
-  }
+async function buildOp(ctx: SyncContext, entry: DirtyEntry, taken: ReadonlySet<string>, removals: Removals): Promise<BuildResult> {
+  const { ring } = ctx;
+  const path = await validPath(ctx, entry);
+  if (path === null) return null;
   // An ignored path is never pushed, except as the deletion the user
   // approved to remove it from the server (the local file stays).
   const removal = removals.paths.has(path);
-  if (ctx.ignore.matches(path) && !removal) {
-    await state.clearDirty(entry.path, entry.gen);
-    return null;
-  }
+  if (ctx.ignore.matches(path) && !removal) return clearAndSkip(ctx, entry);
   if (removal && removals.waitForRules) return 'wait';
   const fileIdBytes = await fileIdFor(ring.namingKey, path);
   const fileId = toHex(fileIdBytes);
-  // Another entry of this round (the same path spelled differently, e.g.
-  // NFD) already has an op for the file: leave this one for the next round
-  // before touching its pending commit.
-  if (taken.has(fileId)) return 'wait';
-  // The file's remote version failed to apply and waits out its backoff: a
-  // commit could only conflict with that version, so wait for it too.
-  if (await isDeferred(ctx, applyKey(fileId))) return 'wait';
-  const rec = await state.getFile(fileId);
+  if (await mustWait(ctx, fileId, taken)) return 'wait';
+  const target = await loadTarget(ctx, path, fileId, fileIdBytes, removal);
+  const resent = await resendPending(ctx, entry, target);
+  if (resent) return resent;
+  const keys = epochKeys(ring, ring.currentEpoch);
+  if (removal) return buildRemoval(ctx, entry, target, keys);
+  if (isNotWrittenHere(target.rec)) return skipUnwritten(ctx, entry, target);
+  return buildFromLocal(ctx, entry, target, keys);
+}
+
+/**
+ * Whether the file's entry waits for the next round: another entry of this
+ * round (the same path spelled differently, e.g. NFD) already has an op for
+ * the file, so this one is left alone before touching its pending commit; or
+ * the file's remote version failed to apply and waits out its backoff, so a
+ * commit could only conflict with that version.
+ */
+async function mustWait(ctx: SyncContext, fileId: string, taken: ReadonlySet<string>): Promise<boolean> {
+  return taken.has(fileId) || (await isDeferred(ctx, applyKey(fileId)));
+}
+
+/** Whether the record is for a version that is not written here (shadowed by a case collision or folder, or over this device's size limit). */
+function isNotWrittenHere(rec: FileRecord | undefined): boolean {
+  return !!(rec?.shadowed || rec?.tooLarge);
+}
+
+async function loadTarget(ctx: SyncContext, path: string, fileId: string, fileIdBytes: Uint8Array, removal: boolean): Promise<Target> {
+  const rec = await ctx.state.getFile(fileId);
   const synced = isSyncedHere(rec);
   // A removal deletes whatever this device last knew on the server, also a version it did not write here.
   const base = removal ? (rec?.versionId ?? '') : synced ? rec.versionId : '';
-  const pending = await state.getPending(fileId);
-  if (pending) {
-    // Resend a pending commit unchanged only while the file's record still
-    // sits on its base. If a pull moved the record (to the pending version
-    // itself, because it landed and came back, or to a newer one), the
-    // pending commit is settled or stale; resending it could "succeed" as
-    // an idempotent retry of an old version and leave this device behind.
-    if (base === pending.baseVersionId) return { entry, pending, data: null, matchesLocal: false, statMtime: -1, readAt: -1 };
-    await state.deletePending(fileId);
+  return { path, fileIdBytes, fileId, rec, live: synced && !rec.deleted ? rec : undefined, base };
+}
+
+/**
+ * The file's pending commit as an op to resend unchanged, or null when there
+ * is none (a stale one is dropped first). Resend only while the file's
+ * record still sits on its base. If a pull moved the record (to the pending
+ * version itself, because it landed and came back, or to a newer one), the
+ * pending commit is settled or stale; resending it could "succeed" as an
+ * idempotent retry of an old version and leave this device behind.
+ */
+async function resendPending(ctx: SyncContext, entry: DirtyEntry, t: Target): Promise<Op | null> {
+  const pending = await ctx.state.getPending(t.fileId);
+  if (!pending) return null;
+  if (t.base === pending.baseVersionId) return { entry, pending, data: null, matchesLocal: false, statMtime: -1, readAt: -1 };
+  await ctx.state.deletePending(t.fileId);
+  return null;
+}
+
+/** An approved removal from the server: a deletion of what this device last knew there, nothing when it knew none. */
+async function buildRemoval(ctx: SyncContext, entry: DirtyEntry, t: Target, keys: EpochKeys): Promise<BuildResult> {
+  if (!t.rec || t.rec.versionId === null || t.rec.deleted) return clearAndSkip(ctx, entry);
+  return deletionOp(ctx, entry, t.path, t.fileIdBytes, t.base, keys);
+}
+
+/** The notice for a local file at the path of a file that is not written here, by why it is not. */
+function notWrittenNotice(rec: FileRecord, path: string): EngineEvent {
+  if (rec.tooLarge) {
+    return { type: 'notice', code: 'TOO_LARGE', persistent: true, path, reason: 'remote', message: `${path} is not synced from this device: the server's version is larger than this device syncs` };
   }
-  const keys = epochKeys(ring, ring.currentEpoch);
-  if (removal) {
-    if (!rec || rec.versionId === null || rec.deleted) {
-      await state.clearDirty(entry.path, entry.gen);
-      return null;
-    }
-    return deletionOp(ctx, entry, path, fileIdBytes, base, keys);
+  if (rec.shadowedBy === 'folder') {
+    return { type: 'notice', code: 'PATH_COLLISION', persistent: false, path, message: `${path} is not synced from this device: the server's file of this name was saved beside a folder that held the name here` };
   }
-  if (rec?.shadowed || rec?.tooLarge) {
-    // Not written here (a case collision or a folder holds the name, or the
-    // remote version is over this device's size limit): never push this
-    // device's state over it. A local file at exactly this path is then not
-    // synced: say so, and why.
-    const st = await ctx.adapter.stat(path);
-    if (st && st.path === path) {
-      ctx.emit(rec.tooLarge
-        ? { type: 'notice', code: 'TOO_LARGE', persistent: true, path, reason: 'remote', message: `${path} is not synced from this device: the server's version is larger than this device syncs` }
-        : rec.shadowedBy === 'folder'
-          ? { type: 'notice', code: 'PATH_COLLISION', persistent: false, path, message: `${path} is not synced from this device: the server's file of this name was saved beside a folder that held the name here` }
-          : { type: 'notice', code: 'CASE_COLLISION', persistent: false, path, message: `${path} is not synced from this device: the server has a file that differs from it only in letter case` });
-    }
-    await state.clearDirty(entry.path, entry.gen);
-    return null;
+  return { type: 'notice', code: 'CASE_COLLISION', persistent: false, path, message: `${path} is not synced from this device: the server has a file that differs from it only in letter case` };
+}
+
+/**
+ * Not written here (a case collision or a folder holds the name, or the
+ * remote version is over this device's size limit): never push this
+ * device's state over it. A local file at exactly this path is then not
+ * synced: say so, and why.
+ */
+async function skipUnwritten(ctx: SyncContext, entry: DirtyEntry, t: Target): Promise<null> {
+  const st = await ctx.adapter.stat(t.path);
+  if (st && st.path === t.path) ctx.emit(notWrittenNotice(t.rec!, t.path));
+  return clearAndSkip(ctx, entry);
+}
+
+/** A local file over the size limit is not read; the user is told once per size and mtime. */
+async function refuseOversize(ctx: SyncContext, entry: DirtyEntry, path: string, stat: FileStat, refusedAs: string | undefined): Promise<null> {
+  const fingerprint = `stat:${stat.size}:${stat.mtime}`;
+  if (refusedAs !== fingerprint) {
+    await ctx.state.putRefusal({ path, fingerprint, message: `larger than ${ctx.maxFileBytes} bytes` });
+    ctx.emit({
+      type: 'notice', code: 'TOO_LARGE', persistent: true, path, reason: 'upload', size: stat.size, limit: ctx.maxFileBytes,
+      message: `${path} (${stat.size} bytes) is larger than this device syncs and was not uploaded`,
+    });
   }
-  const stat = await ctx.adapter.stat(path);
-  const refusal = await state.getRefusal(path);
-  if (stat && stat.path === path && stat.size > ctx.maxFileBytes) {
-    const fingerprint = `stat:${stat.size}:${stat.mtime}`;
-    if (refusal?.fingerprint !== fingerprint) {
-      await state.putRefusal({ path, fingerprint, message: `larger than ${ctx.maxFileBytes} bytes` });
-      ctx.emit({
-        type: 'notice', code: 'TOO_LARGE', persistent: true, path, reason: 'upload', size: stat.size, limit: ctx.maxFileBytes,
-        message: `${path} (${stat.size} bytes) is larger than this device syncs and was not uploaded`,
-      });
-    }
-    await state.clearDirty(entry.path, entry.gen);
-    return null;
-  }
-  let local = await readLocal(ctx, path);
+  return clearAndSkip(ctx, entry);
+}
+
+/** The op for what the local file holds now: a deletion when it is gone, a new version of its content otherwise. */
+async function buildFromLocal(ctx: SyncContext, entry: DirtyEntry, t: Target, keys: EpochKeys): Promise<BuildResult> {
+  const { state } = ctx;
+  const stat = await ctx.adapter.stat(t.path);
+  // What the server refused for this path: a deletion, a content hash, or a size and mtime.
+  const refusedAs = (await state.getRefusal(t.path))?.fingerprint;
+  if (stat && stat.path === t.path && stat.size > ctx.maxFileBytes) return refuseOversize(ctx, entry, t.path, stat, refusedAs);
+  let local = await readLocal(ctx, t.path);
   // A settings file Obsidian rewrote from its stale copy after a remote version arrived: push only what changed here.
-  if (local && synced && !rec.deleted) {
-    local = await mergeStaleWrite(ctx, path, fileId, rec.contentHash, local);
+  if (local && t.live) {
+    local = await mergeStaleWrite(ctx, t.path, t.fileId, t.live.contentHash, local);
     if (!local) return 'wait';
   }
+  // Drawn before the deletion branch as well, which draws its own: seeded runs depend on the sequence.
   const versionId = ctx.random.bytes(16);
+  if (!local) return buildDeletionOfGone(ctx, entry, t, keys, refusedAs);
+  return buildCommit(ctx, entry, t, keys, local, versionId, refusedAs);
+}
 
-  if (!local) {
-    if (!synced || rec.deleted) {
-      await state.clearDirty(entry.path, entry.gen);
-      return null;
-    }
-    // The server refused this deletion: not sent again until the file comes back (the refusal is dropped on the next commit of the path).
-    if (refusal?.fingerprint === DELETION_REFUSED) {
-      await state.clearDirty(entry.path, entry.gen);
-      return null;
-    }
-    return deletionOp(ctx, entry, path, fileIdBytes, base, keys);
+/** The local file is gone: a deletion of the synced file, unless the server refused it before or there is nothing to delete. */
+async function buildDeletionOfGone(ctx: SyncContext, entry: DirtyEntry, t: Target, keys: EpochKeys, refusedAs: string | undefined): Promise<BuildResult> {
+  // The server refused this deletion: not sent again until the file comes back (the refusal is dropped on the next commit of the path).
+  if (!t.live || refusedAs === DELETION_REFUSED) return clearAndSkip(ctx, entry);
+  return deletionOp(ctx, entry, t.path, t.fileIdBytes, t.base, keys);
+}
+
+/** The old path of a rename, normalized; '' when there is none, it is the path itself or it is invalid. */
+function renamedFromOf(entry: DirtyEntry, path: string): string {
+  if (!entry.renamedFrom || entry.renamedFrom === path) return '';
+  try {
+    return normalizePath(entry.renamedFrom);
+  } catch {
+    return '';
   }
+}
 
+/** A file whose content matches the synced version only needs its mtime noted. */
+async function noteUnchanged(ctx: SyncContext, live: FileRecord, local: LocalFile): Promise<void> {
+  if (live.localMtime !== local.stat.mtime || live.localCheckedAt === undefined) {
+    await ctx.state.putFile({ ...live, localMtime: local.stat.mtime, localCheckedAt: local.readAt });
+  }
+}
+
+/** A new version of the local file's content, stored as a pending commit; null when it is what is synced or what the server refused. */
+async function buildCommit(
+  ctx: SyncContext, entry: DirtyEntry, t: Target, keys: EpochKeys, local: LocalFile, versionId: Uint8Array, refusedAs: string | undefined,
+): Promise<BuildResult> {
   const hash = await hashHex(local.data);
-  if (synced && !rec.deleted && rec.contentHash === hash) {
-    if (rec.localMtime !== local.stat.mtime || rec.localCheckedAt === undefined) {
-      await state.putFile({ ...rec, localMtime: local.stat.mtime, localCheckedAt: local.readAt });
-    }
-    await state.clearDirty(entry.path, entry.gen);
-    return null;
+  if (t.live && t.live.contentHash === hash) {
+    await noteUnchanged(ctx, t.live, local);
+    return clearAndSkip(ctx, entry);
   }
-  if (refusal?.fingerprint === hash) {
-    await state.clearDirty(entry.path, entry.gen);
-    return null;
-  }
+  if (refusedAs === hash) return clearAndSkip(ctx, entry);
   const prep = await prepareContent(keys, local.data);
-  let renamedFrom = '';
-  if (entry.renamedFrom && entry.renamedFrom !== path) {
-    try {
-      renamedFrom = normalizePath(entry.renamedFrom);
-    } catch {
-      renamedFrom = '';
-    }
-  }
-  const meta = { path, mtimeMs: local.stat.mtime, size: prep.size, contentHash: prep.contentHash, renamedFrom, deviceName: ctx.deviceName };
+  const renamedFrom = renamedFromOf(entry, t.path);
+  const meta = { path: t.path, mtimeMs: local.stat.mtime, size: prep.size, contentHash: prep.contentHash, renamedFrom, deviceName: ctx.deviceName };
   const p: PendingCommit = {
-    fileId, path, versionId: toHex(versionId), baseVersionId: base, epoch: keys.epoch,
-    encMeta: await encryptMeta(ctx.random, ring.vaultId, keys, fileIdBytes, versionId, meta),
+    fileId: t.fileId, path: t.path, versionId: toHex(versionId), baseVersionId: t.base, epoch: keys.epoch,
+    encMeta: await encryptMeta(ctx.random, ctx.ring.vaultId, keys, t.fileIdBytes, versionId, meta),
     chunkIds: prep.chunkIds, size: prep.size, deleted: false, contentHash: hash, mtime: local.stat.mtime,
-    text: decodeText(path, local.data),
+    text: decodeText(t.path, local.data),
   };
-  await state.putPending(p);
+  await ctx.state.putPending(p);
   return { entry, pending: p, data: local.data, matchesLocal: true, statMtime: local.stat.mtime, readAt: local.readAt };
 }
 

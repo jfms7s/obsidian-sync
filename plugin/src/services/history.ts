@@ -7,7 +7,7 @@ import { MissingEpochKeyError, type VaultKeyring } from '../crypto/vaultkeys';
 import type { LocalState } from '../state/store';
 import { toHex } from '../util/bytes';
 import { normalizePath } from '../util/path';
-import { expectFor, isCoarseMtime, type VaultAdapter } from '../vault/adapter';
+import { expectFor, isCoarseMtime, type FileStat, type VaultAdapter } from '../vault/adapter';
 import { downloadContent, hashHex } from '../sync/content';
 
 /** The file has local changes that have not been synced yet; restoring now would overwrite them. */
@@ -79,6 +79,55 @@ export async function readVersion(api: ApiClient, ring: VaultKeyring, entry: His
   return downloadContent(api, ring, entry.version, entry.meta.contentHash);
 }
 
+/** The entry to restore, readable; for a trash entry (a tombstone), the version the deletion removed. */
+async function restorableVersion(api: ApiClient, ring: VaultKeyring, entry: HistoryEntry): Promise<HistoryEntry & { meta: FileMeta }> {
+  const target = entry.version.deleted ? await removedByDeletion(api, ring, entry) : entry;
+  if (!target.meta) throw new Error('this version cannot be decrypted');
+  return { ...target, meta: target.meta };
+}
+
+/** The newest version with content of a deleted file; NotInTrashError when the file exists again. */
+async function removedByDeletion(api: ApiClient, ring: VaultKeyring, entry: HistoryEntry): Promise<HistoryEntry> {
+  const history = await describe(ring, await api.history(ring.vaultId, entry.version.fileId));
+  if (history[0] && !history[0].version.deleted) throw new NotInTrashError(history[0].meta?.path ?? entry.meta?.path ?? 'the file');
+  const removed = history.find((h) => !h.version.deleted);
+  if (!removed) throw new Error('no restorable version is left');
+  if (!removed.meta) throw new Error('the version the deletion removed cannot be decrypted');
+  return removed;
+}
+
+/** Throws PathOccupiedError when another file, a folder at path, or a file where one of its folders must be holds the name. */
+async function assertPathFree(adapter: VaultAdapter, path: string, stat: FileStat | null): Promise<void> {
+  if (stat && stat.path !== path) throw new PathOccupiedError(path, stat.path);
+  if (await adapter.hasFolder(path)) throw new PathOccupiedError(path, `${path}/`);
+  const parts = path.split('/');
+  for (let i = 1; i < parts.length; i++) {
+    const above = await adapter.stat(parts.slice(0, i).join('/'));
+    if (above) throw new PathOccupiedError(path, above.path);
+  }
+}
+
+/** Throws UnsyncedChangesError unless the local file at path (stat) is exactly what was last synced, or absent and recorded as deleted. */
+async function assertLocalUnchanged(adapter: VaultAdapter, state: LocalState, path: string, fileId: string, stat: FileStat | null): Promise<void> {
+  const local = stat ? await adapter.read(path) : null;
+  const rec = await state.getFile(fileId);
+  if (local) {
+    if (!rec || rec.deleted || rec.contentHash !== (await hashHex(local))) throw new UnsyncedChangesError(path);
+    // With whole-second mtimes an edit saved since the read can keep size
+    // and mtime, so the write precondition cannot see it: compare again.
+    if (isCoarseMtime(stat!.mtime) && !(await stillHolds(adapter, path, rec.contentHash))) throw new UnsyncedChangesError(path);
+  } else if (rec && !rec.deleted) {
+    // Synced as live but gone here: a local delete (or rename) not pushed yet.
+    throw new UnsyncedChangesError(path);
+  }
+}
+
+/** Whether the file at path still has the content hash. */
+async function stillHolds(adapter: VaultAdapter, path: string, contentHash: string | null): Promise<boolean> {
+  const now = await adapter.read(path);
+  return !!now && (await hashHex(now)) === contentHash;
+}
+
 /**
  * Restores an earlier version, or a deleted file from the trash, by writing
  * its content to its path like a user edit; the engine then pushes it as a
@@ -95,42 +144,14 @@ export async function readVersion(api: ApiClient, ring: VaultKeyring, entry: His
  * folders must be.
  */
 export async function restore(api: ApiClient, ring: VaultKeyring, adapter: VaultAdapter, state: LocalState, entry: HistoryEntry): Promise<string> {
-  let target = entry;
-  if (entry.version.deleted) {
-    const history = await describe(ring, await api.history(ring.vaultId, entry.version.fileId));
-    if (history[0] && !history[0].version.deleted) throw new NotInTrashError(history[0].meta?.path ?? entry.meta?.path ?? 'the file');
-    const removed = history.find((h) => !h.version.deleted);
-    if (!removed) throw new Error('no restorable version is left');
-    if (!removed.meta) throw new Error('the version the deletion removed cannot be decrypted');
-    target = removed;
-  }
-  if (!target.meta) throw new Error('this version cannot be decrypted');
+  const target = await restorableVersion(api, ring, entry);
   const path = target.meta.path;
   const fileId = toHex(target.version.fileId);
   // The cheap checks first: a restore that will be refused downloads nothing.
   if (await state.getPending(fileId)) throw new UnsyncedChangesError(path);
   const stat = await adapter.stat(path);
-  if (stat && stat.path !== path) throw new PathOccupiedError(path, stat.path);
-  if (await adapter.hasFolder(path)) throw new PathOccupiedError(path, `${path}/`);
-  const parts = path.split('/');
-  for (let i = 1; i < parts.length; i++) {
-    const above = await adapter.stat(parts.slice(0, i).join('/'));
-    if (above) throw new PathOccupiedError(path, above.path);
-  }
-  const local = stat ? await adapter.read(path) : null;
-  const rec = await state.getFile(fileId);
-  if (local) {
-    if (!rec || rec.deleted || rec.contentHash !== (await hashHex(local))) throw new UnsyncedChangesError(path);
-    // With whole-second mtimes an edit saved since the read can keep size
-    // and mtime, so the write precondition cannot see it: compare again.
-    if (isCoarseMtime(stat!.mtime)) {
-      const now = await adapter.read(path);
-      if (!now || (await hashHex(now)) !== rec.contentHash) throw new UnsyncedChangesError(path);
-    }
-  } else if (rec && !rec.deleted) {
-    // Synced as live but gone here: a local delete (or rename) not pushed yet.
-    throw new UnsyncedChangesError(path);
-  }
+  await assertPathFree(adapter, path, stat);
+  await assertLocalUnchanged(adapter, state, path, fileId, stat);
   const data = await readVersion(api, ring, target);
   // The precondition is the stat from before the download: a file changed meanwhile is not overwritten.
   if (!(await adapter.write(path, data, expectFor(stat)))) throw new UnsyncedChangesError(path);

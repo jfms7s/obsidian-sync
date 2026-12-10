@@ -41,18 +41,18 @@ async function device(name: string, o: { maxFileBytes?: number; ignore?: IgnoreR
   };
   const chunkOwner = new Map<string, string>();
   const version = async (
-    path: string, seq: number, o2: { deleted?: boolean; size?: number; hashLen?: number; garbled?: boolean } = {},
+    path: string, seq: number, given: { deleted?: boolean; size?: number; hashLen?: number; garbled?: boolean } = {},
   ): Promise<RemoteVersion> => {
     const fileId = await fileIdFor(ring.namingKey, path);
     const versionId = r.bytes(16);
-    const deleted = o2.deleted ?? true;
-    const size = deleted ? 0 : (o2.size ?? 1);
+    const { deleted, hashLen, garbled, ...rest } = { deleted: true, size: 1, hashLen: 32, garbled: false, ...given };
+    const size = deleted ? 0 : rest.size;
     const chunkIds = Array.from({ length: Math.ceil(size / CHUNK_SIZE) }, () => r.bytes(32));
     for (const c of chunkIds) chunkOwner.set(toHex(c), path);
-    const meta = { path, mtimeMs: 1, size, contentHash: deleted ? new Uint8Array(0) : r.bytes(o2.hashLen ?? 32), renamedFrom: '', deviceName: 'o' };
+    const meta = { path, mtimeMs: 1, size, contentHash: deleted ? new Uint8Array(0) : r.bytes(hashLen), renamedFrom: '', deviceName: 'o' };
     return {
       fileId, versionId, baseVersionId: new Uint8Array(0), epoch: 1, chunkIds, size, deleted, deviceId: 'x', createdAtMs: 1, seq,
-      encMeta: o2.garbled ? r.bytes(60) : await encryptMeta(r, ring.vaultId, keys, fileId, versionId, meta),
+      encMeta: garbled ? r.bytes(60) : await encryptMeta(r, ring.vaultId, keys, fileId, versionId, meta),
     };
   };
   const requested = () => [...new Set(script.chunkCalls.map((c) => chunkOwner.get(c)!))].sort();

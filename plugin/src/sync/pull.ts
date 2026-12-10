@@ -2,7 +2,7 @@
 // each file's newest version in the page. Also: noticing a server that was
 // restored from a backup.
 import { CHANGES_PAGE_SIZE, HEADS_PAGE_SIZE } from '../api/limits';
-import type { RemoteHead, RemoteVersion } from '../api/types';
+import type { ChangesPage, RemoteHead, RemoteVersion } from '../api/types';
 import type { FileRecord } from '../state/store';
 import { decryptMeta } from '../crypto/objects';
 import { equalBytes, fromHex, toHex } from '../util/bytes';
@@ -48,12 +48,21 @@ export async function remoteHeads(ctx: SyncContext, pageSize = HEADS_PAGE_SIZE):
 export async function serverLostHistory(ctx: SyncContext, heads?: RemoteHead[], records?: Iterable<FileRecord>): Promise<boolean> {
   const byFile = new Map((heads ?? (await remoteHeads(ctx))).map((h) => [toHex(h.fileId), h]));
   for (const rec of records ?? (await ctx.state.allFiles())) {
-    if (rec.versionId === null || !rec.seq) continue;
-    const head = byFile.get(rec.fileId);
-    // The same seq with another version: the server was restored and its new commits reused the seq.
-    if (!head || head.seq < rec.seq || (head.seq === rec.seq && toHex(head.versionId) !== rec.versionId)) return true;
+    if (hasSyncedSeq(rec) && lostFromHead(rec, byFile.get(rec.fileId))) return true;
   }
   return false;
+}
+
+/** Whether the record names a version this device synced at a known seq. */
+function hasSyncedSeq(rec: FileRecord): boolean {
+  return rec.versionId !== null && !!rec.seq;
+}
+
+/** Whether the server's head of a synced file is missing, older than the record, or another version at its seq. */
+function lostFromHead(rec: FileRecord, head: RemoteHead | undefined): boolean {
+  if (!head || head.seq < rec.seq) return true;
+  // The same seq with another version: the server was restored and its new commits reused the seq.
+  return head.seq === rec.seq && toHex(head.versionId) !== rec.versionId;
 }
 
 /** Whether a synced record sits at the seq of one of versions with another version id (one read for the page). */
@@ -118,20 +127,30 @@ class Prefetch {
   private async contentHashIfNeeded(v: RemoteVersion): Promise<Uint8Array | null> {
     const { ctx } = this;
     if (v.deleted || v.size === 0 || v.size > ctx.maxFileBytes) return null;
-    const fileId = toHex(v.fileId);
-    const versionId = toHex(v.versionId);
-    const rec = await ctx.state.getFile(fileId);
-    if (alreadyApplied(rec, versionId, ctx) || (rec?.versionId != null && rec.seq > v.seq)) return null;
-    if ((await ctx.state.getPending(fileId))?.versionId === versionId) return null; // this device's own commit
-    let meta: Awaited<ReturnType<typeof decryptMeta>>;
-    try {
-      meta = await decryptMeta(ctx.ring, v.epoch, v.fileId, v.versionId, v.encMeta);
-    } catch {
-      return null; // its apply reports it
-    }
-    if (ctx.ignore.matches(meta.path) || meta.contentHash.length !== 32) return null;
-    return meta.contentHash;
+    if (await isHereAlready(ctx, v)) return null;
+    return downloadableHash(ctx, v);
   }
+}
+
+/** Whether this device has the version (or a newer one) of the file, or it is this device's own pending commit. */
+async function isHereAlready(ctx: SyncContext, v: RemoteVersion): Promise<boolean> {
+  const fileId = toHex(v.fileId);
+  const versionId = toHex(v.versionId);
+  const rec = await ctx.state.getFile(fileId);
+  if (alreadyApplied(rec, versionId, ctx) || (rec?.versionId != null && rec.seq > v.seq)) return true;
+  return (await ctx.state.getPending(fileId))?.versionId === versionId; // this device's own commit
+}
+
+/** The content hash of a version whose path syncs here, or null when it cannot be read or is not a valid hash (its apply reports it). */
+async function downloadableHash(ctx: SyncContext, v: RemoteVersion): Promise<Uint8Array | null> {
+  let meta: Awaited<ReturnType<typeof decryptMeta>>;
+  try {
+    meta = await decryptMeta(ctx.ring, v.epoch, v.fileId, v.versionId, v.encMeta);
+  } catch {
+    return null; // its apply reports it
+  }
+  if (ctx.ignore.matches(meta.path) || meta.contentHash.length !== 32) return null;
+  return meta.contentHash;
 }
 
 /**
@@ -141,62 +160,87 @@ class Prefetch {
  * the anchor, so that only triggers the heads check, which decides.
  */
 export async function pull(ctx: SyncContext, pageSize = CHANGES_PAGE_SIZE): Promise<PullResult> {
-  const { state } = ctx;
-  let cursor = await state.getCursor();
-  let anchor = await state.getCursorAnchor();
-  let checkAnchor = anchor !== null && anchor.seq === cursor && cursor > 0;
-  let applied = 0;
+  const cursor = await ctx.state.getCursor();
+  const anchor = await ctx.state.getCursorAnchor();
+  const progress: PullProgress = { cursor, anchor, checkAnchor: anchor !== null && anchor.seq === cursor && cursor > 0, applied: 0 };
   for (;;) {
-    const since = checkAnchor ? cursor - 1 : cursor;
+    const since = progress.checkAnchor ? progress.cursor - 1 : progress.cursor;
     const page = await ctx.api.changes(ctx.ring.vaultId, since, pageSize);
     // A synced version above the server's seq cannot exist on a server that
     // kept its history: the cursor alone misses this after a crash left it behind its records.
-    if (page.vaultSeq < cursor || (await state.maxFileSeq()) > page.vaultSeq) throw new ServerRollbackError(cursor, page.vaultSeq);
-    let versions = page.versions;
-    if (checkAnchor) {
-      checkAnchor = false;
-      const first = versions[0];
-      const same = first !== undefined && first.seq === cursor && toHex(first.versionId) === anchor!.versionId;
-      // Only the anchor itself was applied already; another version at
-      // that seq (heads agreeing, below) has not been, so it stays.
-      if (same) versions = versions.slice(1);
-      if (!same) {
-        if (await serverLostHistory(ctx)) throw new ServerRollbackError(cursor, page.vaultSeq);
-        // Only pruned: stop checking until the cursor moves to a new anchor.
-        anchor = null;
-        await state.setCursorAnchor(null);
-      }
-    }
-    // A seq names one version. A different synced version at the same seq
-    // (this device's own commit, say, that it has not pulled yet) means the
-    // server was restored from a backup and its new commits reused the seq.
-    if (await seqReused(ctx, versions)) throw new ServerRollbackError(cursor, page.vaultSeq);
-    let heads = newestPerFile(versions);
-    // The vault's ignore file first, so its rules decide about the rest of the page.
-    const rules = heads.find((h) => toHex(h.fileId) === ctx.vaultIgnoreFileId);
-    if (rules) {
-      heads = heads.filter((h) => h !== rules);
-      await applyHead(ctx, rules, versions);
-      await ctx.reloadVaultIgnore?.();
-      applied++;
-    }
-    const ahead = new Prefetch(ctx, heads);
-    for (let i = 0; i < heads.length; i++) {
-      await ahead.startFrom(i);
-      await applyHead(ctx, heads[i]!, versions, ahead.take(i));
-      applied++;
-    }
-    const last = versions.at(-1);
-    const next = Math.max(cursor, last?.seq ?? 0, page.more ? 0 : page.vaultSeq);
-    if (next !== cursor) {
-      cursor = next;
-      anchor = last && last.seq === cursor ? { seq: cursor, versionId: toHex(last.versionId) } : null;
-      // Saved only after the whole page is applied, so a failure part-way
-      // re-reads the page (applying is idempotent).
-      await state.setCursorAndAnchor(cursor, anchor);
-    }
-    if (!page.more) return { applied, vaultSeq: page.vaultSeq };
+    if (page.vaultSeq < progress.cursor || (await ctx.state.maxFileSeq()) > page.vaultSeq) throw new ServerRollbackError(progress.cursor, page.vaultSeq);
+    const versions = await versionsPastAnchor(ctx, page, progress);
+    await applyPage(ctx, page, versions, progress);
+    await advanceCursor(ctx, page, versions, progress);
+    if (!page.more) return { applied: progress.applied, vaultSeq: page.vaultSeq };
   }
+}
+
+type Anchor = NonNullable<Awaited<ReturnType<SyncContext['state']['getCursorAnchor']>>>;
+
+/** What pull has done so far: where its cursor and anchor are, whether the next page must show the anchor, and how many versions it applied. */
+interface PullProgress {
+  cursor: number;
+  anchor: Anchor | null;
+  checkAnchor: boolean;
+  applied: number;
+}
+
+/**
+ * The page's versions without the anchor, which was applied already. On the
+ * first page after the anchor was saved, a page that does not start with it
+ * means the server may have lost history (heads decide) or only pruned it.
+ */
+async function versionsPastAnchor(ctx: SyncContext, page: ChangesPage, progress: PullProgress): Promise<RemoteVersion[]> {
+  if (!progress.checkAnchor) return page.versions;
+  progress.checkAnchor = false;
+  const first = page.versions[0];
+  const same = first !== undefined && first.seq === progress.cursor && toHex(first.versionId) === progress.anchor!.versionId;
+  // Only the anchor itself was applied already; another version at
+  // that seq (heads agreeing, below) has not been, so it stays.
+  if (same) return page.versions.slice(1);
+  if (await serverLostHistory(ctx)) throw new ServerRollbackError(progress.cursor, page.vaultSeq);
+  // Only pruned: stop checking until the cursor moves to a new anchor.
+  progress.anchor = null;
+  await ctx.state.setCursorAnchor(null);
+  return page.versions;
+}
+
+/** Applies each file's newest version of the page, the vault's ignore file first. */
+async function applyPage(ctx: SyncContext, page: ChangesPage, versions: RemoteVersion[], progress: PullProgress): Promise<void> {
+  // A seq names one version. A different synced version at the same seq
+  // (this device's own commit, say, that it has not pulled yet) means the
+  // server was restored from a backup and its new commits reused the seq.
+  if (await seqReused(ctx, versions)) throw new ServerRollbackError(progress.cursor, page.vaultSeq);
+  const heads = await applyIgnoreFileFirst(ctx, newestPerFile(versions), versions, progress);
+  const ahead = new Prefetch(ctx, heads);
+  for (let i = 0; i < heads.length; i++) {
+    await ahead.startFrom(i);
+    await applyHead(ctx, heads[i]!, versions, ahead.take(i));
+    progress.applied++;
+  }
+}
+
+/** Applies the vault's ignore file among heads, if it is there, so its rules decide about the rest of the page; returns the other heads. */
+async function applyIgnoreFileFirst(ctx: SyncContext, heads: RemoteVersion[], versions: RemoteVersion[], progress: PullProgress): Promise<RemoteVersion[]> {
+  const rules = heads.find((h) => toHex(h.fileId) === ctx.vaultIgnoreFileId);
+  if (!rules) return heads;
+  await applyHead(ctx, rules, versions);
+  await ctx.reloadVaultIgnore?.();
+  progress.applied++;
+  return heads.filter((h) => h !== rules);
+}
+
+/** Moves the cursor to the end of the page (and the anchor to its last version when it sits there). */
+async function advanceCursor(ctx: SyncContext, page: ChangesPage, versions: RemoteVersion[], progress: PullProgress): Promise<void> {
+  const last = versions.at(-1);
+  const next = Math.max(progress.cursor, last?.seq ?? 0, page.more ? 0 : page.vaultSeq);
+  if (next === progress.cursor) return;
+  progress.cursor = next;
+  progress.anchor = last && last.seq === next ? { seq: next, versionId: toHex(last.versionId) } : null;
+  // Saved only after the whole page is applied, so a failure part-way
+  // re-reads the page (applying is idempotent).
+  await ctx.state.setCursorAndAnchor(next, progress.anchor);
 }
 
 /**
