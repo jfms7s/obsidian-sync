@@ -1,9 +1,10 @@
 // Simulated devices running the real engine (no UI): a fixture Device plus
 // a SyncEngine over the same state, adapter and network.
+import { keyringFromStored } from '../../src/services/vaults';
 import { SyncEngine } from '../../src/sync/engine';
 import type { RestartBase } from '../../src/sync/settings-files';
 import { SETTINGS_SYNC_OFF, type SettingsSyncPolicy } from '../../src/vault/config-policy';
-import { newDevice, newUser, type Device, type DeviceOptions, type User } from './fixture';
+import { newDevice, newUser, text, type Device, type DeviceOptions, type User } from './fixture';
 import type { TestServer } from './server';
 
 export interface SimClient extends Device {
@@ -87,6 +88,28 @@ export async function makePair(
   const a = await makeClient(srv, user, { name: 'Laptop', vault: 'create', caseInsensitive: opts.caseInsensitiveA ?? false });
   const b = await makeClient(srv, user, { name: 'Phone', vault: a.vaultId, caseInsensitive: opts.caseInsensitiveB ?? false });
   return [a, b];
+}
+
+/** One device "A" of a fresh user on a new vault, with the vault's keyring. */
+export async function makeSolo(srv: TestServer, opts: { caseInsensitive?: boolean; coarseMtime?: boolean } = {}) {
+  const user = await newUser(srv);
+  const a = await makeClient(srv, user, { name: 'A', vault: 'create', ...opts });
+  return { user, a, ring: await keyringFromStored((await a.state.getVault())!) };
+}
+
+/** Devices "A" and "B" of a fresh user on one vault, with the vault's keyring. */
+export async function makeDuo(srv: TestServer) {
+  const { user, a, ring } = await makeSolo(srv);
+  const b = await makeClient(srv, user, { name: 'B', vault: a.vaultId });
+  return { user, a, b, ring };
+}
+
+/** Writes n.md as v1 then v2 on a, settling the group after each. */
+export async function writeTwoVersions(a: SimClient, group: SimClient[]): Promise<void> {
+  await a.adapter.write('n.md', text('v1\n'));
+  await settle(group);
+  await a.adapter.write('n.md', text('v2\n'));
+  await settle(group);
 }
 
 export async function settle(clients: SimClient[], maxRounds = 20): Promise<void> {

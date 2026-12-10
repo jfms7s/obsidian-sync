@@ -3,9 +3,8 @@
 // older between two client actions.
 import { describe, expect, it } from 'vitest';
 import { fileHistory, listTrash, readVersion, restore } from '../../src/services/history';
-import { keyringFromStored } from '../../src/services/vaults';
-import { makeClient, settle } from '../helpers/client';
-import { files, newUser, text } from '../helpers/fixture';
+import { makeDuo, settle, writeTwoVersions } from '../helpers/client';
+import { files, text } from '../helpers/fixture';
 import { useTestServer, type TestServer } from '../helpers/server';
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -17,14 +16,8 @@ useTestServer((s) => (srv = s));
 
 describe('server maintenance', () => {
   it('prunes old history: the old version is gone and restoring it fails without touching the vault', async () => {
-    const user = await newUser(srv);
-    const a = await makeClient(srv, user, { name: 'A', vault: 'create' });
-    const b = await makeClient(srv, user, { name: 'B', vault: a.vaultId });
-    const ring = await keyringFromStored((await a.state.getVault())!);
-    await a.adapter.write('n.md', text('v1\n'));
-    await settle([a, b]);
-    await a.adapter.write('n.md', text('v2\n'));
-    await settle([a, b]);
+    const { a, b, ring } = await makeDuo(srv);
+    await writeTwoVersions(a, [a, b]);
     const before = await fileHistory(a.api, ring, 'n.md');
     expect(before).toHaveLength(2);
 
@@ -41,10 +34,7 @@ describe('server maintenance', () => {
   });
 
   it('purges the trash: the deleted file is no longer listed and a stale entry cannot be restored', async () => {
-    const user = await newUser(srv);
-    const a = await makeClient(srv, user, { name: 'A', vault: 'create' });
-    const b = await makeClient(srv, user, { name: 'B', vault: a.vaultId });
-    const ring = await keyringFromStored((await a.state.getVault())!);
+    const { a, b, ring } = await makeDuo(srv);
     await a.adapter.write('gone.md', text('bye\n'));
     await a.adapter.write('kept.md', text('stay\n'));
     await settle([a, b]);
@@ -63,9 +53,7 @@ describe('server maintenance', () => {
   });
 
   it('collects the chunk of a commit that never reached the server, and the device uploads it again', async () => {
-    const user = await newUser(srv);
-    const a = await makeClient(srv, user, { name: 'A', vault: 'create' });
-    const b = await makeClient(srv, user, { name: 'B', vault: a.vaultId });
+    const { a, b } = await makeDuo(srv);
     await a.adapter.write('late.md', text('written before a long time offline\n'));
     a.net.failNextRequest('POST', '/commit');
     await a.engine.runCycle(); // the chunk is uploaded, the commit never arrives
