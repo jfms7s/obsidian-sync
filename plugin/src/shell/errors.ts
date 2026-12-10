@@ -14,37 +14,45 @@ interface UserError {
   kind: 'retry' | 'login' | 'fix-input' | 'none';
 }
 
-function apiMessage(err: ApiError): UserError {
-  switch (err.code) {
-    case ErrorCode.UNAUTHORIZED:
-      return { kind: 'login', message: 'The server did not accept this device or those credentials. Sign in again.' };
-    case ErrorCode.DEVICE_REVOKED:
-      return { kind: 'login', message: 'This device was removed from your account. Sign in again.' };
-    case ErrorCode.WRONG_PASSWORD:
-      // Two-step sign-in answers a missing, wrong or used code with this code too; its message names the code.
-      if (/\bcode\b/i.test(err.message)) {
-        return { kind: 'fix-input', message: 'The code is wrong or was used already. Enter the code your authenticator app shows now, or a recovery code.' };
-      }
-      return { kind: 'fix-input', message: 'The account password is wrong.' };
-    case ErrorCode.SECOND_FACTOR_REQUIRED:
-      return { kind: 'fix-input', message: 'Enter the code from your authenticator app, or a recovery code.' };
-    case ErrorCode.QUOTA_EXCEEDED:
-      return { kind: 'none', message: 'The storage quota is used up. Free some space or ask the server\'s administrator.' };
-    case ErrorCode.RATE_LIMITED: {
-      const s = Math.max(1, Math.ceil((err.retryAfterMs ?? 0) / 1000));
-      return { kind: 'retry', message: `Too many requests. Try again in ${s} seconds.` };
-    }
-    case ErrorCode.TOO_LARGE:
-      return { kind: 'none', message: 'The file is too large for the server.' };
-    case ErrorCode.STALE_EPOCH:
-      return { kind: 'retry', message: 'The vault key changed. Try again.' };
-    case ErrorCode.INVALID:
-      return { kind: 'fix-input', message: `The server refused this: ${err.message}` };
-    default:
-      return err.status >= 500 || err.code === ErrorCode.INTERNAL
-        ? { kind: 'retry', message: 'The server had a problem. Try again later.' }
-        : { kind: 'none', message: `The server answered: ${err.message}` };
+function wrongPassword(err: ApiError): UserError {
+  // Two-step sign-in answers a missing, wrong or used code with this code too; its message names the code.
+  if (/\bcode\b/i.test(err.message)) {
+    return { kind: 'fix-input', message: 'The code is wrong or was used already. Enter the code your authenticator app shows now, or a recovery code.' };
   }
+  return { kind: 'fix-input', message: 'The account password is wrong.' };
+}
+
+function rateLimited(err: ApiError): UserError {
+  const s = Math.max(1, Math.ceil((err.retryAfterMs ?? 0) / 1000));
+  return { kind: 'retry', message: `Too many requests. Try again in ${s} seconds.` };
+}
+
+function refused(err: ApiError): UserError {
+  return { kind: 'fix-input', message: `The server refused this: ${err.message}` };
+}
+
+/** An answer that does not depend on the error's details. */
+function fixed(kind: UserError['kind'], message: string): (err: ApiError) => UserError {
+  return () => ({ kind, message });
+}
+
+const API_MESSAGES: Partial<Record<ErrorCode, (err: ApiError) => UserError>> = {
+  [ErrorCode.UNAUTHORIZED]: fixed('login', 'The server did not accept this device or those credentials. Sign in again.'),
+  [ErrorCode.DEVICE_REVOKED]: fixed('login', 'This device was removed from your account. Sign in again.'),
+  [ErrorCode.WRONG_PASSWORD]: wrongPassword,
+  [ErrorCode.SECOND_FACTOR_REQUIRED]: fixed('fix-input', 'Enter the code from your authenticator app, or a recovery code.'),
+  [ErrorCode.QUOTA_EXCEEDED]: fixed('none', 'The storage quota is used up. Free some space or ask the server\'s administrator.'),
+  [ErrorCode.RATE_LIMITED]: rateLimited,
+  [ErrorCode.TOO_LARGE]: fixed('none', 'The file is too large for the server.'),
+  [ErrorCode.STALE_EPOCH]: fixed('retry', 'The vault key changed. Try again.'),
+  [ErrorCode.INVALID]: refused,
+};
+
+function apiMessage(err: ApiError): UserError {
+  const known = API_MESSAGES[err.code];
+  if (known) return known(err);
+  if (err.status >= 500 || err.code === ErrorCode.INTERNAL) return { kind: 'retry', message: 'The server had a problem. Try again later.' };
+  return { kind: 'none', message: `The server answered: ${err.message}` };
 }
 
 /** message as a sentence: capitalised, ending with a full stop; fallback when it is empty. */
@@ -59,17 +67,29 @@ function fallbackText(err: InvalidRecoveryWordsError | KeysAlreadySetUpError | S
   return 'The keys were already set up with another passphrase.';
 }
 
+type ErrorClass = abstract new (...args: never[]) => Error;
+
+/** Errors worded the same whatever they carry, in the order they are tried. */
+const FIXED_ERRORS: ReadonlyArray<readonly [ErrorClass, UserError]> = [
+  [NetworkError, { kind: 'retry', message: 'Cannot reach the server. Check the address and your connection.' }],
+  [InsecureServerUrlError, { kind: 'fix-input', message: 'The server address must start with https:// (http:// is allowed only for localhost).' }],
+  // Subclasses of CryptoError first.
+  [Argon2TooCostlyError, { kind: 'none', message: 'This account asks for more memory to unlock than this device allows.' }],
+  [MissingEpochKeyError, { kind: 'retry', message: 'This device does not have the key for part of this vault yet.' }],
+  [WrongPassphraseError, { kind: 'fix-input', message: 'That passphrase does not unlock the account keys.' }],
+  [WrongRecoveryWordsError, { kind: 'fix-input', message: 'Those recovery words do not unlock this account\'s keys.' }],
+  // Any other decryption or verification failure: a damaged or tampered object, not something the user typed.
+  [CryptoError, { kind: 'none', message: 'This data could not be decrypted or verified; it may be damaged on the server.' }],
+];
+
 export function describeError(err: unknown): UserError {
   if (err instanceof ApiError) return apiMessage(err);
-  if (err instanceof NetworkError) return { kind: 'retry', message: 'Cannot reach the server. Check the address and your connection.' };
-  if (err instanceof InsecureServerUrlError) return { kind: 'fix-input', message: 'The server address must start with https:// (http:// is allowed only for localhost).' };
-  // Subclasses of CryptoError first.
-  if (err instanceof Argon2TooCostlyError) return { kind: 'none', message: 'This account asks for more memory to unlock than this device allows.' };
-  if (err instanceof MissingEpochKeyError) return { kind: 'retry', message: 'This device does not have the key for part of this vault yet.' };
-  if (err instanceof WrongPassphraseError) return { kind: 'fix-input', message: 'That passphrase does not unlock the account keys.' };
-  if (err instanceof WrongRecoveryWordsError) return { kind: 'fix-input', message: 'Those recovery words do not unlock this account\'s keys.' };
-  // Any other decryption or verification failure: a damaged or tampered object, not something the user typed.
-  if (err instanceof CryptoError) return { kind: 'none', message: 'This data could not be decrypted or verified; it may be damaged on the server.' };
+  for (const [type, shown] of FIXED_ERRORS) if (err instanceof type) return { ...shown };
+  return describeServiceError(err);
+}
+
+/** The errors the account and history services throw, and anything else. */
+function describeServiceError(err: unknown): UserError {
   if (err instanceof InvalidRecoveryWordsError || err instanceof KeysAlreadySetUpError || err instanceof SetupPassphraseMismatchError) {
     return { kind: 'fix-input', message: sentence(err.message, fallbackText(err)) };
   }

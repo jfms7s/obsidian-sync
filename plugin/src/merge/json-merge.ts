@@ -50,14 +50,15 @@ export function mergeJsonSettings(base: string | null, ours: string, theirs: str
   const out: JsonObject = {};
   const keys = [...Object.keys(t), ...Object.keys(o).filter((k) => !has(t, k)), ...Object.keys(b).filter((k) => !has(t, k) && !has(o, k))];
   for (const k of keys) {
-    const inB = has(b, k);
-    const inO = has(o, k);
-    const inT = has(t, k);
-    const oursChanged = inO !== inB || (inO && !same(o[k], b[k]));
-    const theirsChanged = inT !== inB || (inT && !same(t[k], b[k]));
     // Unchanged here, or changed on both sides: the remote side wins. Changed only here: ours.
-    const [present, value] = oursChanged && !theirsChanged ? [inO, o[k]] : [inT, t[k]];
-    if (present) out[k] = value;
+    const side = changedSince(b, o, k) && !changedSince(b, t, k) ? o : t;
+    if (has(side, k)) out[k] = side[k];
   }
   return JSON.stringify(out, null, 2);
+}
+
+/** Whether key k was added, removed or given another value in side, compared with base. */
+function changedSince(base: JsonObject, side: JsonObject, k: string): boolean {
+  const inSide = has(side, k);
+  return inSide !== has(base, k) || (inSide && !same(side[k], base[k]));
 }

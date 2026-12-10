@@ -17,30 +17,45 @@ export type SetupStep =
   | { kind: 'confirm-ignores' }
   | { kind: 'ready' };
 
+type Session = NonNullable<Awaited<ReturnType<LocalState['getSession']>>>;
+type Vault = Awaited<ReturnType<LocalState['getVault']>>;
+type KeyStatus = Awaited<ReturnType<typeof keyStatus>>;
+
+function afterVaultChosen(vault: NonNullable<Vault>): SetupStep {
+  return vault.ignoresUnconfirmed ? { kind: 'confirm-ignores' } : { kind: 'ready' };
+}
+
+/** The step when the server could not be asked: a device that was set up keeps syncing (and reports being offline itself). */
+async function offlineStep(state: LocalState, session: Session, vault: Vault, err: unknown): Promise<SetupStep> {
+  const keys = await state.getUserKeys();
+  if (!(err instanceof NetworkError)) throw err;
+  // Finished but not confirmed recovery words come first, as they do online.
+  const words = await recoveryWordsToConfirm(state, session);
+  if (words !== null) return { kind: 'confirm-recovery', words };
+  if (keys?.userId === session.userId && vault && vault.userId === session.userId) return afterVaultChosen(vault);
+  throw err;
+}
+
+const KEY_STEPS: Partial<Record<KeyStatus, SetupStep>> = {
+  'needs-setup': { kind: 'setup-keys', reupload: false },
+  'needs-reupload': { kind: 'setup-keys', reupload: true },
+  'needs-unlock': { kind: 'unlock' },
+};
+
 export async function nextStep(state: LocalState, deps: ClientDeps = {}): Promise<SetupStep> {
   const session = await state.getSession();
   if (!session) return { kind: 'login' };
   const vault = await state.getVault();
-  const vaultReady = !!vault && vault.userId === session.userId;
-  let status: Awaited<ReturnType<typeof keyStatus>>;
+  let status: KeyStatus;
   try {
     status = await keyStatus(state, apiFor(session, deps), session);
   } catch (err) {
-    // Offline: a device that was set up keeps syncing (and reports being offline itself).
-    const keys = await state.getUserKeys();
-    // Finished but not confirmed recovery words come first, as they do online.
-    if (err instanceof NetworkError) {
-      const words = await recoveryWordsToConfirm(state, session);
-      if (words !== null) return { kind: 'confirm-recovery', words };
-    }
-    if (err instanceof NetworkError && keys?.userId === session.userId && vaultReady) return vault.ignoresUnconfirmed ? { kind: 'confirm-ignores' } : { kind: 'ready' };
-    throw err;
+    return offlineStep(state, session, vault, err);
   }
   const words = await recoveryWordsToConfirm(state, session);
   if (words !== null) return { kind: 'confirm-recovery', words };
-  if (status === 'needs-setup') return { kind: 'setup-keys', reupload: false };
-  if (status === 'needs-reupload') return { kind: 'setup-keys', reupload: true };
-  if (status === 'needs-unlock') return { kind: 'unlock' };
-  if (!vaultReady) return { kind: 'choose-vault' };
-  return vault.ignoresUnconfirmed ? { kind: 'confirm-ignores' } : { kind: 'ready' };
+  const keyStep = KEY_STEPS[status];
+  if (keyStep) return { ...keyStep };
+  if (!vault || vault.userId !== session.userId) return { kind: 'choose-vault' };
+  return afterVaultChosen(vault);
 }
