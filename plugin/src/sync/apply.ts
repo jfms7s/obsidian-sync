@@ -15,7 +15,7 @@ import { applyKey, clearFailure, isDeferred, isFileError, recordFailure } from '
 import { isSyncedHere, readLocal } from './local';
 import { rememberBeforeWrite, rememberWritten } from './settings-files';
 
-export { isSyncedHere, readLocal, type LocalFile } from './local';
+export { isSyncedHere, readLocal } from './local';
 
 /**
  * The path recorded for a file outside a device's only-folders whitelist,

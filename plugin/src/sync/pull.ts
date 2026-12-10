@@ -10,7 +10,7 @@ import { alreadyApplied, applyHead, ensureHeadApplied } from './apply';
 import { downloadContent } from './content';
 import { ServerRollbackError, type SyncContext } from './context';
 
-export interface PullResult {
+interface PullResult {
   applied: number;
   vaultSeq: number;
 }
@@ -75,7 +75,7 @@ async function seqReused(ctx: SyncContext, versions: readonly RemoteVersion[]): 
 /** How many versions of a page download at once, the one being applied included. */
 export const PREFETCH_VERSIONS = 4;
 /** Content bytes downloaded ahead of the apply at most; a larger version is downloaded when its turn comes. */
-export const PREFETCH_BYTES = 32 << 20;
+const PREFETCH_BYTES = 32 << 20;
 
 /**
  * Downloads the content of the next few versions of a page while the

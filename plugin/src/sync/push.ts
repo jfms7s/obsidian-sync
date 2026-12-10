@@ -27,7 +27,7 @@ import type { LocalFile } from './local';
 /** Bounds one push round so memory stays small; the engine runs rounds until nothing is left. */
 export const MAX_FILES_PER_ROUND = 200;
 /** The default for SyncContext.maxBytesPerRound; the shell sets less on a phone. */
-export const MAX_BYTES_PER_ROUND = 64 << 20;
+const MAX_BYTES_PER_ROUND = 64 << 20;
 /** How many chunks upload at once. */
 export const UPLOAD_CONCURRENCY = 3;
 
@@ -41,7 +41,7 @@ export class PushMemory implements HoldMemory {
   heldNotified = 0;
 }
 
-export interface PushResult {
+interface PushResult {
   /** Dirty entries were looked at (false: nothing to do). */
   worked: boolean;
   /**
