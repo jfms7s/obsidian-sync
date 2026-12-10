@@ -3,7 +3,7 @@
 import { toBinary, create } from '@bufbuild/protobuf';
 import { ApiError, ErrorCode } from '../api/errors';
 import { COMMIT_BATCH_BYTES, MAX_CHUNK_EXISTS_BATCH, MAX_COMMITS_PER_REQUEST } from '../api/limits';
-import type { CommitInput } from '../api/types';
+import type { CommitInput, CommitReply } from '../api/types';
 import { encryptChunk, encryptMeta, fileIdFor } from '../crypto/objects';
 import { epochKeys, type EpochKeys } from '../crypto/vaultkeys';
 import { CommitSchema } from '../gen/obsync/v1/obsync_pb';
@@ -335,59 +335,88 @@ async function loadRemovals(ctx: SyncContext, entries: readonly DirtyEntry[]): P
   return { paths: approved, waitForRules: entries.some((e) => isVaultIgnoreFile(e.path, ctx.adapter.caseInsensitive)) };
 }
 
-/** Uploads every chunk the server lacks. Ops whose content can no longer be produced are dropped (and rebuilt next round). */
-async function uploadChunks(ctx: SyncContext, ops: Op[]): Promise<Op[]> {
-  const wanted: Array<{ id: Uint8Array; op: Op; idx: number }> = [];
+interface WantedChunk {
+  id: Uint8Array;
+  op: Op;
+  /** The chunk's index in its op's content. */
+  idx: number;
+}
+
+/** Each distinct chunk id of the ops once, with the op (and index) to produce it from. */
+function wantedChunks(ops: readonly Op[]): WantedChunk[] {
+  const wanted: WantedChunk[] = [];
   const seen = new Set<string>();
   for (const op of ops) {
     op.pending.chunkIds.forEach((id, idx) => {
       const k = toHex(id);
-      if (!seen.has(k)) {
-        seen.add(k);
-        wanted.push({ id, op, idx });
-      }
+      if (seen.has(k)) return;
+      seen.add(k);
+      wanted.push({ id, op, idx });
     });
   }
+  return wanted;
+}
+
+/**
+ * The content of a resent pending commit read from disk again: a pending
+ * commit from before a restart needs it still there. A file whose size
+ * changed is not even read (it may be huge now): the pending commit is stale
+ * either way. A failure to look at the file is recorded and counts as gone.
+ */
+async function reloadContent(ctx: SyncContext, p: PendingCommit): Promise<LocalFile | null> {
+  try {
+    const st = await ctx.adapter.stat(p.path);
+    return st && st.path === p.path && st.size === p.size && st.size <= ctx.maxFileBytes ? await readLocal(ctx, p.path) : null;
+  } catch (err) {
+    if (isCycleError(err)) throw err;
+    await recordFailure(ctx, pushKey(p.path), p.path, err);
+    return null;
+  }
+}
+
+/** Makes sure the op has its content at hand (a resent pending commit reads it from disk again); false, with its pending commit dropped, when it can no longer be produced. */
+async function ensureContent(ctx: SyncContext, op: Op): Promise<boolean> {
+  if (op.data) return true;
+  const local = await reloadContent(ctx, op.pending);
+  if (!local || (await hashHex(local.data)) !== op.pending.contentHash) {
+    await ctx.state.deletePending(op.pending.fileId);
+    return false;
+  }
+  op.data = local.data;
+  return true;
+}
+
+/** The chunks of the batch the server lacks and whose op still has its content; ops that lost it join `dropped`. One at a time. */
+async function missingWithContent(ctx: SyncContext, batch: readonly WantedChunk[], exists: readonly boolean[], dropped: Set<Op>): Promise<WantedChunk[]> {
+  const missing: WantedChunk[] = [];
+  for (let j = 0; j < batch.length; j++) {
+    const w = batch[j]!;
+    if (exists[j] || dropped.has(w.op)) continue;
+    if (!(await ensureContent(ctx, w.op))) {
+      dropped.add(w.op);
+      continue;
+    }
+    missing.push(w);
+  }
+  return missing;
+}
+
+async function uploadChunk(ctx: SyncContext, w: WantedChunk): Promise<void> {
+  const chunk = splitChunks(w.op.data!)[w.idx]!;
+  const sealed = await encryptChunk(ctx.random, ctx.ring.vaultId, epochKeys(ctx.ring, w.op.pending.epoch), w.id, chunk);
+  await ctx.api.putChunk(ctx.ring.vaultId, w.id, sealed);
+}
+
+/** Uploads every chunk the server lacks. Ops whose content can no longer be produced are dropped (and rebuilt next round). */
+async function uploadChunks(ctx: SyncContext, ops: Op[]): Promise<Op[]> {
+  const wanted = wantedChunks(ops);
   const dropped = new Set<Op>();
-  const keys = (epoch: number) => epochKeys(ctx.ring, epoch);
   for (let i = 0; i < wanted.length; i += MAX_CHUNK_EXISTS_BATCH) {
     const batch = wanted.slice(i, i + MAX_CHUNK_EXISTS_BATCH);
     const exists = await ctx.api.chunksExist(ctx.ring.vaultId, batch.map((w) => w.id));
-    const missing: typeof batch = [];
-    // First, one at a time, make sure each op's content is at hand (a
-    // resent pending commit reads it from disk again, or is dropped).
-    for (let j = 0; j < batch.length; j++) {
-      const w = batch[j]!;
-      if (exists[j] || dropped.has(w.op)) continue;
-      if (!w.op.data) {
-        // A pending commit from before a restart: its content must still be
-        // on disk. A file whose size changed is not even read (it may be
-        // huge now): the pending commit is stale either way.
-        const p = w.op.pending;
-        let local: Awaited<ReturnType<typeof readLocal>>;
-        try {
-          const st = await ctx.adapter.stat(p.path);
-          local = st && st.path === p.path && st.size === p.size && st.size <= ctx.maxFileBytes ? await readLocal(ctx, p.path) : null;
-        } catch (err) {
-          if (isCycleError(err)) throw err;
-          await recordFailure(ctx, pushKey(w.op.pending.path), w.op.pending.path, err);
-          local = null;
-        }
-        if (!local || (await hashHex(local.data)) !== w.op.pending.contentHash) {
-          await ctx.state.deletePending(w.op.pending.fileId);
-          dropped.add(w.op);
-          continue;
-        }
-        w.op.data = local.data;
-      }
-      missing.push(w);
-    }
-    // Then upload a few chunks at a time.
-    await mapConcurrently(missing, UPLOAD_CONCURRENCY, async (w) => {
-      const chunk = splitChunks(w.op.data!)[w.idx]!;
-      const sealed = await encryptChunk(ctx.random, ctx.ring.vaultId, keys(w.op.pending.epoch), w.id, chunk);
-      await ctx.api.putChunk(ctx.ring.vaultId, w.id, sealed);
-    });
+    // First, one at a time, make sure each op's content is at hand; then upload a few chunks at a time.
+    const missing = await missingWithContent(ctx, batch, exists, dropped);
+    await mapConcurrently(missing, UPLOAD_CONCURRENCY, (w) => uploadChunk(ctx, w));
   }
   return ops.filter((op) => !dropped.has(op));
 }
@@ -415,118 +444,191 @@ function renamesTogether(sorted: DirtyEntry[]): DirtyEntry[] {
   return out;
 }
 
-/** One push round over up to MAX_FILES_PER_ROUND dirty paths. */
-export async function pushRound(ctx: SyncContext, mem: PushMemory): Promise<PushResult> {
-  const result: PushResult = { worked: false, attempted: 0, committed: 0, conflicts: 0, staleEpoch: false };
+function comparePaths(a: DirtyEntry, b: DirtyEntry): number {
+  if (a.path < b.path) return -1;
+  return a.path > b.path ? 1 : 0;
+}
+
+/** The dirty entries this round looks at, in path order with each rename's old path right before its new one. */
+async function entriesToPush(ctx: SyncContext, mem: PushMemory): Promise<DirtyEntry[]> {
   // Over the whole dirty set, not one round: a large deletion is held before any of it is pushed.
   const toPush = await holdLargeDeletions(ctx, mem, await ctx.state.dirtyEntries());
-  const entries = renamesTogether(toPush.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0)));
-  if (entries.length === 0) return result;
-  result.worked = true;
+  return renamesTogether(toPush.sort(comparePaths));
+}
 
-  const removals = await loadRemovals(ctx, entries);
-  let ops: Op[] = [];
+/**
+ * Builds the op of one entry: null when it has none (waiting out a backoff or
+ * a file of this round, failing, or nothing to commit). `result.attempted`
+ * counts the entries worked on, whatever came of them.
+ */
+async function buildEntry(ctx: SyncContext, entry: DirtyEntry, fileIds: ReadonlySet<string>, removals: Removals, result: PushResult): Promise<Op | null> {
+  if (await isDeferred(ctx, pushKey(entry.path))) return null;
+  let op: BuildResult;
+  try {
+    op = await buildOp(ctx, entry, fileIds, removals);
+  } catch (err) {
+    // One unreadable file must not stop the others (failures.ts).
+    if (isCycleError(err)) throw err;
+    result.attempted++;
+    await recordFailure(ctx, pushKey(entry.path), entry.path, err);
+    return null;
+  }
+  if (op === 'wait') return null;
+  result.attempted++;
+  await clearFailure(ctx, pushKey(entry.path));
+  return op;
+}
+
+/** The ops of the entries that fit in the round's file count and byte budget. */
+async function buildOps(ctx: SyncContext, entries: readonly DirtyEntry[], removals: Removals, result: PushResult): Promise<Op[]> {
+  const ops: Op[] = [];
   let bytes = 0;
   const fileIds = new Set<string>();
   for (const entry of entries) {
     if (ops.length >= MAX_FILES_PER_ROUND || bytes >= (ctx.maxBytesPerRound ?? MAX_BYTES_PER_ROUND)) break;
-    if (await isDeferred(ctx, pushKey(entry.path))) continue;
-    let op: Op | null | 'wait';
-    try {
-      op = await buildOp(ctx, entry, fileIds, removals);
-    } catch (err) {
-      // One unreadable file must not stop the others (failures.ts).
-      if (isCycleError(err)) throw err;
-      result.attempted++;
-      await recordFailure(ctx, pushKey(entry.path), entry.path, err);
-      continue;
-    }
-    if (op === 'wait') continue;
-    result.attempted++;
-    await clearFailure(ctx, pushKey(entry.path));
+    const op = await buildEntry(ctx, entry, fileIds, removals, result);
     if (!op) continue;
     fileIds.add(op.pending.fileId);
     ops.push(op);
     bytes += op.pending.size;
   }
-  if (ops.length === 0) return result;
-  // Deletions first: a case-only rename (todo.md → TODO.md) must free the
-  // old name before the new one exists for case-insensitive peers.
-  ops.sort((a, b) => Number(b.pending.deleted) - Number(a.pending.deleted));
+  return ops;
+}
 
-  ops = await uploadChunks(ctx, ops);
-  const conflicts: Array<{ fileId: Uint8Array; head: Uint8Array }> = [];
+type CommitResult = CommitReply['results'][number];
+
+/** What the results of a round's commits add up to. */
+interface CommitRun {
+  ctx: SyncContext;
+  mem: PushMemory;
+  removals: Removals;
+  result: PushResult;
+  conflicts: Array<{ fileId: Uint8Array; head: Uint8Array }>;
+  unexpected: ApiError | null;
+}
+
+/** The commit landed: the file is synced at the new version and its entry cleared (when the commit still describes the local file). */
+async function applyAccepted(run: CommitRun, op: Op, r: CommitResult): Promise<void> {
+  const { ctx, mem, removals, result } = run;
+  const p = op.pending;
+  result.committed++;
+  mem.missingChunk.delete(p.fileId);
+  await ctx.state.recordSynced(
+    { fileId: p.fileId, path: p.path, versionId: p.versionId, deleted: p.deleted, ...deletedVersionOf(p.deleted, p.baseVersionId), contentHash: p.contentHash, size: p.size,
+      localMtime: op.matchesLocal ? op.statMtime : -1, hasBase: false, seq: r.seq,
+      ...(op.matchesLocal && op.statMtime !== -1 ? { localCheckedAt: op.readAt } : {}) },
+    p.text,
+    true,
+  );
+  await ctx.state.deleteRefusal(p.path);
+  if (op.matchesLocal) await ctx.state.clearDirty(op.entry.path, op.entry.gen);
+  if (p.deleted && removals.paths.has(p.path)) await forgetServerRemovals(ctx.state, [p.path]);
+}
+
+/** Someone else committed first: the pending commit goes, and the file is reconciled with the head after the round. */
+async function applyConflict(run: CommitRun, op: Op, r: CommitResult): Promise<void> {
+  run.result.conflicts++;
+  await run.ctx.state.deletePending(op.pending.fileId);
+  run.conflicts.push({ fileId: r.fileId, head: r.headVersionId });
+}
+
+/** The server lacks a chunk: the pending commit stays and the next round's exists check uploads the chunk again, up to three times. */
+async function applyMissingChunk(run: CommitRun, op: Op): Promise<void> {
+  const { fileId } = op.pending;
+  const n = (run.mem.missingChunk.get(fileId) ?? 0) + 1;
+  run.mem.missingChunk.set(fileId, n);
+  if (n < 3) return;
+  await run.ctx.state.deletePending(fileId);
+  run.mem.missingChunk.delete(fileId);
+}
+
+async function applyStaleEpoch(run: CommitRun, op: Op): Promise<void> {
+  await run.ctx.state.deletePending(op.pending.fileId);
+  run.result.staleEpoch = true;
+}
+
+/** The notice for a commit the server refused for good. */
+function refusalNotice(code: ErrorCode, p: PendingCommit, r: CommitResult): EngineEvent {
+  const tooLarge = code === ErrorCode.TOO_LARGE;
+  return {
+    type: 'notice', code: tooLarge ? 'TOO_LARGE' : 'COMMIT_REJECTED', persistent: tooLarge,
+    path: p.path, ...(tooLarge ? { reason: 'server' } : r.error?.message ? { reason: r.error.message } : {}),
+    message: `${p.path} was not synced: ${r.error?.message ?? 'rejected by the server'}`,
+  };
+}
+
+/** The server refused the commit for good (too large, invalid): not retried until the file changes. */
+async function applyRefused(run: CommitRun, op: Op, r: CommitResult, code: ErrorCode): Promise<void> {
+  const { ctx } = run;
+  const p = op.pending;
+  await ctx.state.deletePending(p.fileId);
+  await ctx.state.putRefusal({ path: p.path, fingerprint: p.contentHash ?? DELETION_REFUSED, message: r.error?.message ?? 'rejected' });
+  // A resent pending commit may describe an older state of the
+  // file: then the entry stays and the next round looks at the file
+  // as it is now (the refusal only covers the refused content).
+  if (op.matchesLocal) await ctx.state.clearDirty(op.entry.path, op.entry.gen);
+  ctx.emit(refusalNotice(code, p, r));
+}
+
+/**
+ * A code the server does not send for one commit (or none at all): keep the
+ * pending commit and fail the cycle, which backs off and resends it, rather
+ * than refusing the file for good.
+ */
+function applyUnexpected(run: CommitRun, r: CommitResult, code: ErrorCode): void {
+  run.unexpected ??= new ApiError(code, r.error?.message || 'unexpected commit result', 200);
+}
+
+/** Handles the server's answer for one op's commit. */
+async function applyResult(run: CommitRun, op: Op, r: CommitResult): Promise<void> {
+  if (r.ok) return applyAccepted(run, op, r);
+  const code: ErrorCode = r.error?.code ?? ErrorCode.INTERNAL;
+  switch (code) {
+    case ErrorCode.CONFLICT:
+      return applyConflict(run, op, r);
+    case ErrorCode.MISSING_CHUNK:
+      return applyMissingChunk(run, op);
+    case ErrorCode.STALE_EPOCH:
+      return applyStaleEpoch(run, op);
+    case ErrorCode.TOO_LARGE:
+    case ErrorCode.INVALID:
+      return applyRefused(run, op, r, code);
+    default:
+      return applyUnexpected(run, r, code);
+  }
+}
+
+/** Commits the ops in batches and handles each result. */
+async function commitOps(run: CommitRun, ops: readonly Op[]): Promise<void> {
+  const { ctx } = run;
   const byFile = new Map(ops.map((op) => [op.pending.fileId, op]));
-  let unexpected: ApiError | null = null;
   for (const batch of batchCommits(ops.map((op) => toCommit(op.pending)))) {
     const reply = await ctx.api.commit(ctx.ring.vaultId, batch);
-    for (const r of reply.results) {
-      const op = byFile.get(toHex(r.fileId))!;
-      const p = op.pending;
-      if (r.ok) {
-        result.committed++;
-        mem.missingChunk.delete(p.fileId);
-        await ctx.state.recordSynced(
-          { fileId: p.fileId, path: p.path, versionId: p.versionId, deleted: p.deleted, ...deletedVersionOf(p.deleted, p.baseVersionId), contentHash: p.contentHash, size: p.size,
-            localMtime: op.matchesLocal ? op.statMtime : -1, hasBase: false, seq: r.seq,
-            ...(op.matchesLocal && op.statMtime !== -1 ? { localCheckedAt: op.readAt } : {}) },
-          p.text,
-          true,
-        );
-        await ctx.state.deleteRefusal(p.path);
-        if (op.matchesLocal) await ctx.state.clearDirty(op.entry.path, op.entry.gen);
-        if (p.deleted && removals.paths.has(p.path)) await forgetServerRemovals(ctx.state, [p.path]);
-        continue;
-      }
-      const code: ErrorCode = r.error?.code ?? ErrorCode.INTERNAL;
-      switch (code) {
-        case ErrorCode.CONFLICT:
-          result.conflicts++;
-          await ctx.state.deletePending(p.fileId);
-          conflicts.push({ fileId: r.fileId, head: r.headVersionId });
-          break;
-        case ErrorCode.MISSING_CHUNK: {
-          // Keep the pending commit; the next round's exists check uploads the chunk again.
-          const n = (mem.missingChunk.get(p.fileId) ?? 0) + 1;
-          mem.missingChunk.set(p.fileId, n);
-          if (n >= 3) {
-            await ctx.state.deletePending(p.fileId);
-            mem.missingChunk.delete(p.fileId);
-          }
-          break;
-        }
-        case ErrorCode.STALE_EPOCH:
-          await ctx.state.deletePending(p.fileId);
-          result.staleEpoch = true;
-          break;
-        case ErrorCode.TOO_LARGE:
-        case ErrorCode.INVALID: {
-          // Not retried until the file changes.
-          await ctx.state.deletePending(p.fileId);
-          await ctx.state.putRefusal({ path: p.path, fingerprint: p.contentHash ?? DELETION_REFUSED, message: r.error?.message ?? 'rejected' });
-          // A resent pending commit may describe an older state of the
-          // file: then the entry stays and the next round looks at the file
-          // as it is now (the refusal only covers the refused content).
-          if (op.matchesLocal) await ctx.state.clearDirty(op.entry.path, op.entry.gen);
-          ctx.emit({
-            type: 'notice', code: code === ErrorCode.TOO_LARGE ? 'TOO_LARGE' : 'COMMIT_REJECTED', persistent: code === ErrorCode.TOO_LARGE,
-            path: p.path, ...(code === ErrorCode.TOO_LARGE ? { reason: 'server' } : r.error?.message ? { reason: r.error.message } : {}),
-            message: `${p.path} was not synced: ${r.error?.message ?? 'rejected by the server'}`,
-          });
-          break;
-        }
-        default:
-          // A code the server does not send for one commit (or none at all):
-          // keep the pending commit and fail the cycle, which backs off and
-          // resends it, rather than refusing the file for good.
-          unexpected ??= new ApiError(code, r.error?.message || 'unexpected commit result', 200);
-      }
-    }
+    for (const r of reply.results) await applyResult(run, byFile.get(toHex(r.fileId))!, r);
   }
-  if (conflicts.length > 0) {
+}
+
+/** One push round over up to MAX_FILES_PER_ROUND dirty paths. */
+export async function pushRound(ctx: SyncContext, mem: PushMemory): Promise<PushResult> {
+  const result: PushResult = { worked: false, attempted: 0, committed: 0, conflicts: 0, staleEpoch: false };
+  const entries = await entriesToPush(ctx, mem);
+  if (entries.length === 0) return result;
+  result.worked = true;
+
+  const removals = await loadRemovals(ctx, entries);
+  const built = await buildOps(ctx, entries, removals, result);
+  if (built.length === 0) return result;
+  // Deletions first: a case-only rename (todo.md → TODO.md) must free the
+  // old name before the new one exists for case-insensitive peers.
+  built.sort((a, b) => Number(b.pending.deleted) - Number(a.pending.deleted));
+
+  const ops = await uploadChunks(ctx, built);
+  const run: CommitRun = { ctx, mem, removals, result, conflicts: [], unexpected: null };
+  await commitOps(run, ops);
+  if (run.conflicts.length > 0) {
     await pull(ctx);
-    for (const c of conflicts) await resolveConflict(ctx, c.fileId, c.head);
+    for (const c of run.conflicts) await resolveConflict(ctx, c.fileId, c.head);
   }
-  if (unexpected) throw unexpected;
+  if (run.unexpected) throw run.unexpected;
   return result;
 }
