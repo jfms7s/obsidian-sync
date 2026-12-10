@@ -103,6 +103,16 @@ function statusCode(status: number): ErrorCode {
   }
 }
 
+/** The code and message of a protobuf Error body, or null when the body is something else or carries no code. */
+function serverError(body: ArrayBuffer): { code: ErrorCode; message: string | undefined } | null {
+  try {
+    const e = fromBinary(ErrorSchema, new Uint8Array(body));
+    return e.code === ErrorCode.UNSPECIFIED ? null : { code: e.code, message: e.message || undefined };
+  } catch {
+    return null; // not an Error
+  }
+}
+
 /** A 64-bit field as a number; a value beyond 2^53 - 1 is a malformed response. */
 function num(v: bigint, what: string): number {
   try {
@@ -149,45 +159,40 @@ export class ApiClient {
   private async send(method: string, path: string, opts: CallOptions = {}): Promise<HttpResponse> {
     const wait = this.gate.remainingMs();
     if (wait > 0) throw new ApiError(ErrorCode.RATE_LIMITED, `rate limited; retry in ${Math.ceil(wait / 1000)} s`, 429, wait);
+    const req: HttpRequest = { method, headers: this.requestHeaders(opts) };
+    if (opts.body) req.body = bs(opts.body);
+    const resp = await this.transmit(method, path, req);
+    if (resp.status >= 200 && resp.status < 300) return resp;
+    throw await this.toError(resp);
+  }
+
+  private requestHeaders(opts: CallOptions): Record<string, string> {
     const headers: Record<string, string> = {};
     if (opts.auth !== false) {
       if (!this.token) throw new ApiError(ErrorCode.UNAUTHORIZED, 'not logged in', 0);
       headers['Authorization'] = `Bearer ${this.token}`;
     }
     if (opts.body) headers['Content-Type'] = opts.contentType ?? PROTO;
-    let resp: HttpResponse;
+    return headers;
+  }
+
+  private async transmit(method: string, path: string, req: HttpRequest): Promise<HttpResponse> {
     try {
-      const req: HttpRequest = { method, headers };
-      if (opts.body) req.body = bs(opts.body);
-      resp = await this.fetchFn(this.baseUrl + path, req);
+      return await this.fetchFn(this.baseUrl + path, req);
     } catch (err) {
       throw new NetworkError(`${method} ${path}: ${errorMessage(err)}`, err);
     }
-    if (resp.status >= 200 && resp.status < 300) return resp;
-    throw await this.toError(resp);
   }
 
   private async toError(resp: HttpResponse): Promise<ApiError> {
     const retryAfterMs = parseRetryAfter(resp.headers.get('Retry-After'), this.clock.now());
     if (resp.status === 429 && retryAfterMs !== undefined) this.gate.block(retryAfterMs);
-    let code = statusCode(resp.status);
-    let message = `HTTP ${resp.status}`;
     // Always read the body, so the connection is released.
     const body = await resp.arrayBuffer().catch(() => null);
     // Only a protobuf Error with a code is the obsync server speaking; a
     // body that is cut off, empty or something else keeps the status-derived code.
-    if (body !== null && (resp.headers.get('Content-Type') ?? '').startsWith(PROTO)) {
-      try {
-        const e = fromBinary(ErrorSchema, new Uint8Array(body));
-        if (e.code !== ErrorCode.UNSPECIFIED) {
-          code = e.code;
-          if (e.message) message = e.message;
-        }
-      } catch {
-        // not an Error
-      }
-    }
-    return new ApiError(code, message, resp.status, retryAfterMs);
+    const sent = body !== null && (resp.headers.get('Content-Type') ?? '').startsWith(PROTO) ? serverError(body) : null;
+    return new ApiError(sent?.code ?? statusCode(resp.status), sent?.message ?? `HTTP ${resp.status}`, resp.status, retryAfterMs);
   }
 
   private async body(resp: HttpResponse, what: string): Promise<Uint8Array> {

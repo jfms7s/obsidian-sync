@@ -1,7 +1,7 @@
 // WebSocket client for the hub (server/internal/hub): Auth first, then
 // Subscribe, Ping every 30 s, reconnect with backoff (spec §5.4, §7.5).
 import { create, fromBinary, toBinary, type MessageInitShape } from '@bufbuild/protobuf';
-import { ClientFrameSchema, ErrorCode, ServerFrameSchema } from '../gen/obsync/v1/obsync_pb';
+import { ClientFrameSchema, ErrorCode, ServerFrameSchema, type Error as ApiErrorFrame, type Notify } from '../gen/obsync/v1/obsync_pb';
 import { backoffDelay, type BackoffPolicy, DEFAULT_BACKOFF } from '../util/backoff';
 import type { Clock, TimerHandle } from '../util/clock';
 import { toSafeNumber } from '../util/int';
@@ -174,50 +174,63 @@ export class HubClient {
     const f = frame.frame;
     switch (f.case) {
       case 'authOk':
-        this.authed = true;
-        this.attempt = 0;
-        this.lastSeq.clear();
-        this.send({ case: 'subscribe', value: { vaultIds: this.opts.vaultIds } });
-        this.schedulePing();
-        this.handlers.onConnected();
+        this.onAuthOk();
         break;
-      case 'notify': {
-        let seq: number;
-        try {
-          seq = toSafeNumber(f.value.seq, 'seq');
-        } catch {
-          break;
-        }
-        // The server keeps notifications monotonic per vault; this guards anyway.
-        if (seq > (this.lastSeq.get(f.value.vaultId) ?? -1)) {
-          this.lastSeq.set(f.value.vaultId, seq);
-          this.handlers.onNotify(f.value.vaultId, seq);
-        }
+      case 'notify':
+        this.onNotifyFrame(f.value);
         break;
-      }
       case 'pong':
-        // Only a Pong ends the wait: other frames (a Notify racing the Ping)
-        // do not schedule the next Ping, so they must not cancel this one.
-        if (this.pongTimer) this.opts.clock.clearTimeout(this.pongTimer);
-        this.pongTimer = null;
-        this.schedulePing();
+        this.onPong();
         break;
-      case 'error': {
-        const { code, message } = f.value;
-        if (code === ErrorCode.DEVICE_REVOKED || code === ErrorCode.UNAUTHORIZED) {
-          this.stop();
-          this.handlers.onAuthFailure(code, message);
-        } else if (code === ErrorCode.VAULT_NOT_FOUND || code === ErrorCode.NOT_FOUND) {
-          // A 0.1.x server sends NOT_FOUND here; the hub has no other not-found.
-          this.handlers.onVaultNotFound();
-        }
-        // RATE_LIMITED and other errors are followed by the server closing
-        // the socket; onclose reconnects with backoff.
+      case 'error':
+        this.onErrorFrame(f.value);
         break;
-      }
       default:
         break;
     }
+  }
+
+  private onAuthOk(): void {
+    this.authed = true;
+    this.attempt = 0;
+    this.lastSeq.clear();
+    this.send({ case: 'subscribe', value: { vaultIds: this.opts.vaultIds } });
+    this.schedulePing();
+    this.handlers.onConnected();
+  }
+
+  private onNotifyFrame(notify: Notify): void {
+    let seq: number;
+    try {
+      seq = toSafeNumber(notify.seq, 'seq');
+    } catch {
+      return;
+    }
+    // The server keeps notifications monotonic per vault; this guards anyway.
+    if (seq > (this.lastSeq.get(notify.vaultId) ?? -1)) {
+      this.lastSeq.set(notify.vaultId, seq);
+      this.handlers.onNotify(notify.vaultId, seq);
+    }
+  }
+
+  private onPong(): void {
+    // Only a Pong ends the wait: other frames (a Notify racing the Ping)
+    // do not schedule the next Ping, so they must not cancel this one.
+    if (this.pongTimer) this.opts.clock.clearTimeout(this.pongTimer);
+    this.pongTimer = null;
+    this.schedulePing();
+  }
+
+  private onErrorFrame({ code, message }: ApiErrorFrame): void {
+    if (code === ErrorCode.DEVICE_REVOKED || code === ErrorCode.UNAUTHORIZED) {
+      this.stop();
+      this.handlers.onAuthFailure(code, message);
+    } else if (code === ErrorCode.VAULT_NOT_FOUND || code === ErrorCode.NOT_FOUND) {
+      // A 0.1.x server sends NOT_FOUND here; the hub has no other not-found.
+      this.handlers.onVaultNotFound();
+    }
+    // RATE_LIMITED and other errors are followed by the server closing
+    // the socket; onclose reconnects with backoff.
   }
 }
 
