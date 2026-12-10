@@ -219,16 +219,33 @@ func TestSecondFactorOnlyLoginBranches(t *testing.T) {
 }
 
 // DisableTOTP runs verifyBothFactors, so it stands for every caller of it.
+type factorCase struct {
+	name     string
+	password string
+	code     func(f *faultyService) string
+	set      func(f *faultyService, userID *string)
+	want     error // matched with errors.Is when set
+	invalid  bool  // an INVALID error, when want and text are unset
+	text     string
+}
+
+// check fails unless err is the error the case expects.
+func (tc factorCase) check(t *testing.T, err error) {
+	t.Helper()
+	switch {
+	case tc.want != nil:
+		wantErrIs(t, err, tc.want)
+	case tc.text != "":
+		if err == nil || !strings.Contains(err.Error(), tc.text) {
+			t.Fatalf("err = %v, want %q", err, tc.text)
+		}
+	case apperr.CodeOf(err) != apperr.Invalid || !tc.invalid:
+		t.Fatalf("err = %v, want an INVALID error", err)
+	}
+}
+
 func TestVerifyBothFactorsBranches(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		password string
-		code     func(f *faultyService) string
-		set      func(f *faultyService, userID *string)
-		want     error // matched with errors.Is when set
-		invalid  bool  // an INVALID error, when want and text are unset
-		text     string
-	}{
+	for _, tc := range []factorCase{
 		{name: "no password", password: "", want: auth.ErrPasswordRequired},
 		{name: "overlong password", password: strings.Repeat("x", 1025), invalid: true},
 		{name: "unknown user", password: "correct horse", set: func(_ *faultyService, id *string) { *id = ids.New() }, want: auth.ErrUnauthorized},
@@ -263,18 +280,7 @@ func TestVerifyBothFactorsBranches(t *testing.T) {
 				code = tc.code(f)
 			}
 			err := f.svc.DisableTOTP(ctx, id, tc.password, code)
-			switch {
-			case tc.want != nil:
-				wantErrIs(t, err, tc.want)
-			case tc.text != "":
-				if err == nil || !strings.Contains(err.Error(), tc.text) {
-					t.Fatalf("err = %v, want %q", err, tc.text)
-				}
-			default:
-				if apperr.CodeOf(err) != apperr.Invalid || !tc.invalid {
-					t.Fatalf("err = %v, want an INVALID error", err)
-				}
-			}
+			tc.check(t, err)
 			if err != nil && !strings.Contains(tc.name, "off") && !f.stillOn(t) {
 				t.Fatal("a refused disable turned TOTP off")
 			}
