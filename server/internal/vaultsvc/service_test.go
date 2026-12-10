@@ -67,6 +67,20 @@ func TestKeyBundleRules(t *testing.T) {
 		t.Fatalf("before upload err = %v, want NOT_FOUND", err)
 	}
 
+	requireFirstUploadNeedsOnlyToken(t, f)
+	requireIdenticalRetriesCheckNoPassword(t, f)
+	requireReplacementNeedsPassword(t, f)
+
+	// Public keys never change, even with the password.
+	other := bundle(7)
+	other.CurrentPassword = "right"
+	if err := f.svc.PutKeyBundle(ctx, f.user.ID, other); apperr.CodeOf(err) != apperr.Invalid {
+		t.Fatalf("new public keys: err = %v, want INVALID", err)
+	}
+}
+
+func requireFirstUploadNeedsOnlyToken(t *testing.T, f fixture) {
+	t.Helper()
 	// The first upload needs only the token.
 	first := bundle(1)
 	if err := f.svc.PutKeyBundle(ctx, f.user.ID, first); err != nil {
@@ -76,7 +90,10 @@ func TestKeyBundleRules(t *testing.T) {
 	if err != nil || !bytes.Equal(got.PassWrapped, first.PassWrapped) || got.CurrentPassword != "" {
 		t.Fatalf("stored = %v, err %v", got, err)
 	}
+}
 
+func requireIdenticalRetriesCheckNoPassword(t *testing.T, f fixture) {
+	t.Helper()
 	// Resending exactly the stored bundle needs no password and checks none.
 	if err := f.svc.PutKeyBundle(ctx, f.user.ID, bundle(1)); err != nil || f.pw.checks != 0 {
 		t.Fatalf("identical retry: err %v, %d password checks", err, f.pw.checks)
@@ -86,7 +103,10 @@ func TestKeyBundleRules(t *testing.T) {
 	if err := f.svc.PutKeyBundle(ctx, f.user.ID, retry); err != nil || f.pw.checks != 0 {
 		t.Fatalf("identical retry with a password: err %v, %d password checks", err, f.pw.checks)
 	}
+}
 
+func requireReplacementNeedsPassword(t *testing.T, f fixture) {
+	t.Helper()
 	// A replacement needs the account password.
 	changed := bundle(1)
 	changed.PassWrapped = []byte("new passphrase")
@@ -103,13 +123,6 @@ func TestKeyBundleRules(t *testing.T) {
 	}
 	if got, _ := f.svc.KeyBundle(ctx, f.user.ID); !bytes.Equal(got.PassWrapped, []byte("new passphrase")) || got.CurrentPassword != "" {
 		t.Fatalf("replacement not stored, or the password was: %v", got)
-	}
-
-	// Public keys never change, even with the password.
-	other := bundle(7)
-	other.CurrentPassword = "right"
-	if err := f.svc.PutKeyBundle(ctx, f.user.ID, other); apperr.CodeOf(err) != apperr.Invalid {
-		t.Fatalf("new public keys: err = %v, want INVALID", err)
 	}
 }
 
@@ -235,6 +248,12 @@ func TestCreateVault(t *testing.T) {
 		t.Fatalf("list = %+v, err %v", list, err)
 	}
 
+	requireMalformedVaultsRejected(t, f)
+	requireVaultBoundsAllowed(t, f)
+}
+
+func requireMalformedVaultsRejected(t *testing.T, f fixture) {
+	t.Helper()
 	// A new vault has exactly the naming key (epoch 0) and the first content key (epoch 1).
 	for name, mutate := range map[string]func(*vaultsvc.NewVault){
 		"bad id":         func(n *vaultsvc.NewVault) { n.ID = "not-hex" },
@@ -254,7 +273,10 @@ func TestCreateVault(t *testing.T) {
 			t.Errorf("%s: err = %v, want INVALID", name, err)
 		}
 	}
+}
 
+func requireVaultBoundsAllowed(t *testing.T, f fixture) {
+	t.Helper()
 	// The bounds themselves are allowed.
 	for name, mutate := range map[string]func(*vaultsvc.NewVault){
 		"longest name":   func(n *vaultsvc.NewVault) { n.EncName = make([]byte, 1024) },
