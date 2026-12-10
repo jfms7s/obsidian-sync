@@ -422,26 +422,8 @@ func (r *Runner) sweepOrphans(ctx context.Context, at time.Time) {
 	if !ok || r.cfg.ChunkBlobKey == nil {
 		return
 	}
-	has, err := r.st.HasChunks(ctx)
-	if err == nil && !has {
-		// Blobs without a single chunk row look like a database that does
-		// not belong to this blob directory, not like all of them being
-		// orphaned.
-		r.log.Warn("skipped the orphaned blob sweep: the database has no chunks")
-		return
-	}
-	var known int
-	if err == nil {
-		known, err = r.st.CountOrphanCandidates(ctx)
-	}
-	var active time.Time
-	if err == nil {
-		active, _, err = r.st.LastChunkActivity(ctx)
-	}
-	if err != nil {
-		if ctx.Err() == nil {
-			r.log.Warn("sweep orphaned blobs", "err", err)
-		}
+	known, active, ok := r.orphanSweepInputs(ctx)
+	if !ok {
 		return
 	}
 	if !r.activityRead {
@@ -450,24 +432,7 @@ func (r *Runner) sweepOrphans(ctx context.Context, at time.Time) {
 	wait := max(r.cfg.GCGrace, sweepInterval)
 	s := &orphanSweep{r: r, now: at, wait: wait, room: r.maxOrphanCandidates - known,
 		active: active, firstActive: r.firstActivity, upLongEnough: r.uptime() >= wait}
-	batch := make([]string, 0, orphanBatch)
-	// Never consider a blob younger than a temp file the sweep may remove:
-	// a Put does not go that long without writing.
-	err = sw.WalkKeys(ctx, max(r.cfg.GCGrace, staleTempAge), func(key string) error {
-		if !r.cfg.ChunkBlobKey(key) {
-			return nil
-		}
-		batch = append(batch, key)
-		if len(batch) < orphanBatch {
-			return nil
-		}
-		err := s.check(ctx, batch)
-		batch = batch[:0]
-		return err
-	})
-	if err == nil {
-		err = s.check(ctx, batch)
-	}
+	err := s.walk(ctx, sw)
 	if err == nil {
 		// The walk saw every old blob: a candidate it did not see lost its
 		// file (or got young again) and is not an orphan to wait on.
@@ -475,6 +440,33 @@ func (r *Runner) sweepOrphans(ctx context.Context, at time.Time) {
 	}
 	r.cfg.Metrics.OrphanBlobsDeleted(s.deleted)
 	s.report(ctx, err)
+}
+
+// orphanSweepInputs reads what a sweep needs from the database: the number of
+// recorded candidates and the latest chunk activity. ok is false if the sweep
+// should not run, after logging why.
+func (r *Runner) orphanSweepInputs(ctx context.Context) (known int, active time.Time, ok bool) {
+	has, err := r.st.HasChunks(ctx)
+	if err == nil && !has {
+		// Blobs without a single chunk row look like a database that does
+		// not belong to this blob directory, not like all of them being
+		// orphaned.
+		r.log.Warn("skipped the orphaned blob sweep: the database has no chunks")
+		return 0, time.Time{}, false
+	}
+	if err == nil {
+		known, err = r.st.CountOrphanCandidates(ctx)
+	}
+	if err == nil {
+		active, _, err = r.st.LastChunkActivity(ctx)
+	}
+	if err != nil {
+		if ctx.Err() == nil {
+			r.log.Warn("sweep orphaned blobs", "err", err)
+		}
+		return 0, time.Time{}, false
+	}
+	return known, active, true
 }
 
 // orphanSweep is the state of one sweepOrphans.
@@ -534,18 +526,47 @@ func (s *orphanSweep) check(ctx context.Context, keys []string) error {
 	if err != nil {
 		return err
 	}
-	var seen, ripe []string
+	seen, ripe := s.triage(rowless, known)
+	if err := st.RecordOrphanCandidates(ctx, seen, s.r.holder, s.now); err != nil {
+		return err
+	}
+	return s.delete(ctx, ripe)
+}
+
+// walk checks every old, upload-shaped blob key the blob store lists, in
+// batches.
+func (s *orphanSweep) walk(ctx context.Context, sw OrphanSweeper) error {
+	r := s.r
+	batch := make([]string, 0, orphanBatch)
+	// Never consider a blob younger than a temp file the sweep may remove:
+	// a Put does not go that long without writing.
+	err := sw.WalkKeys(ctx, max(r.cfg.GCGrace, staleTempAge), func(key string) error {
+		if !r.cfg.ChunkBlobKey(key) {
+			return nil
+		}
+		batch = append(batch, key)
+		if len(batch) < orphanBatch {
+			return nil
+		}
+		err := s.check(ctx, batch)
+		batch = batch[:0]
+		return err
+	})
+	if err == nil {
+		err = s.check(ctx, batch)
+	}
+	return err
+}
+
+// triage splits rowless keys into those to record as seen and those ripe for
+// deletion.
+func (s *orphanSweep) triage(rowless []string, known map[string]store.OrphanCandidate) (seen, ripe []string) {
 	for _, k := range rowless {
 		c, ok := known[k]
 		switch {
 		case ok && c.SeenBy == s.r.holder && s.now.Sub(c.FirstSeen) >= s.wait:
 			seen = append(seen, k)
-			switch {
-			case !s.upLongEnough: // the wall clock stepped forward
-				s.heldUptime++
-			case !s.active.After(c.FirstSeen), !s.active.After(s.firstActive): // nobody uses this database
-				s.heldIdle++
-			default:
+			if s.ripe(c) {
 				ripe = append(ripe, k)
 			}
 		case ok: // waiting, or recorded by another runner: start over
@@ -558,15 +579,26 @@ func (s *orphanSweep) check(ctx context.Context, keys []string) error {
 			s.full = true
 		}
 	}
-	if err := st.RecordOrphanCandidates(ctx, seen, s.r.holder, s.now); err != nil {
-		return err
+	return seen, ripe
+}
+
+// ripe reports whether a candidate that waited long enough by the sweep clock
+// may be deleted, counting it as held back if not.
+func (s *orphanSweep) ripe(c store.OrphanCandidate) bool {
+	switch {
+	case !s.upLongEnough: // the wall clock stepped forward
+		s.heldUptime++
+		return false
+	case !s.active.After(c.FirstSeen), !s.active.After(s.firstActive): // nobody uses this database
+		s.heldIdle++
+		return false
 	}
-	return s.delete(ctx, ripe)
+	return true
 }
 
 // delete deletes the ripe candidates that still have no row, up to the
 // sweep's cap, and forgets them.
-func (s *orphanSweep) delete(ctx context.Context, ripe []string) (err error) {
+func (s *orphanSweep) delete(ctx context.Context, ripe []string) error {
 	if len(ripe) == 0 {
 		return nil
 	}
@@ -575,26 +607,7 @@ func (s *orphanSweep) delete(ctx context.Context, ripe []string) (err error) {
 	if err != nil {
 		return err
 	}
-	var gone []string
-	for _, k := range ripe {
-		if named[k] {
-			gone = append(gone, k) // got a row: not an orphan
-			continue
-		}
-		if s.deleted >= s.r.maxOrphanDeletes {
-			err = errOrphanCap
-			break
-		}
-		if err = ctx.Err(); err != nil { // the lease was lost, or the server stops
-			break
-		}
-		if derr := s.r.blobs.Delete(ctx, k); derr != nil {
-			s.r.log.Warn("delete orphaned blob", "blob_key", k, "err", derr)
-			continue
-		}
-		s.deleted++
-		gone = append(gone, k)
-	}
+	gone, err := s.deleteUnnamed(ctx, ripe, named)
 	if len(gone) > 0 {
 		if derr := s.r.st.DropOrphanCandidates(ctx, gone); derr != nil && err == nil {
 			err = derr
@@ -603,25 +616,40 @@ func (s *orphanSweep) delete(ctx context.Context, ripe []string) (err error) {
 	return err
 }
 
+// deleteUnnamed deletes the blobs of ripe that have no row, until the cap or
+// the context ends it. It returns the keys to forget: those deleted and those
+// that got a row.
+func (s *orphanSweep) deleteUnnamed(ctx context.Context, ripe []string, named map[string]bool) ([]string, error) {
+	var gone []string
+	for _, k := range ripe {
+		if named[k] {
+			gone = append(gone, k) // got a row: not an orphan
+			continue
+		}
+		if s.deleted >= s.r.maxOrphanDeletes {
+			return gone, errOrphanCap
+		}
+		if err := ctx.Err(); err != nil { // the lease was lost, or the server stops
+			return gone, err
+		}
+		if derr := s.r.blobs.Delete(ctx, k); derr != nil {
+			s.r.log.Warn("delete orphaned blob", "blob_key", k, "err", derr)
+			continue
+		}
+		s.deleted++
+		gone = append(gone, k)
+	}
+	return gone, nil
+}
+
 // report logs what the sweep did: at WARN when it hit a cap or did more than
 // orphanWarnAbove of something, since a database that does not belong to
 // the blob directory looks like that.
 func (s *orphanSweep) report(ctx context.Context, err error) {
 	log := s.r.log
 	capped := errors.Is(err, errOrphanCap)
-	switch {
-	case capped || s.deleted > orphanWarnAbove:
-		log.Warn("deleted orphaned blobs", "removed", s.deleted, "capped", capped)
-	case s.deleted > 0:
-		log.Info("deleted orphaned blobs", "removed", s.deleted, "capped", false)
-	}
-	switch {
-	case s.found > orphanWarnAbove:
-		log.Warn("found blob files no chunk names; if this database belongs to this blob directory, "+
-			"they are deleted a day or more from now", "found", s.found)
-	case s.found > 0:
-		log.Info("found blob files no chunk names; they are deleted a day or more from now", "found", s.found)
-	}
+	s.reportDeleted(capped)
+	s.reportFound()
 	if s.full {
 		log.Warn("orphaned blob candidates not recorded: the table is full", "max", s.r.maxOrphanCandidates)
 	}
@@ -635,6 +663,25 @@ func (s *orphanSweep) report(ctx context.Context, err error) {
 	}
 	if err != nil && !capped && ctx.Err() == nil {
 		log.Warn("sweep orphaned blobs", "err", err)
+	}
+}
+
+func (s *orphanSweep) reportDeleted(capped bool) {
+	switch {
+	case capped || s.deleted > orphanWarnAbove:
+		s.r.log.Warn("deleted orphaned blobs", "removed", s.deleted, "capped", capped)
+	case s.deleted > 0:
+		s.r.log.Info("deleted orphaned blobs", "removed", s.deleted, "capped", false)
+	}
+}
+
+func (s *orphanSweep) reportFound() {
+	switch {
+	case s.found > orphanWarnAbove:
+		s.r.log.Warn("found blob files no chunk names; if this database belongs to this blob directory, "+
+			"they are deleted a day or more from now", "found", s.found)
+	case s.found > 0:
+		s.r.log.Info("found blob files no chunk names; they are deleted a day or more from now", "found", s.found)
 	}
 }
 
