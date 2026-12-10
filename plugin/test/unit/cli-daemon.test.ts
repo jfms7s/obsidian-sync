@@ -21,6 +21,9 @@ import { readStatus } from '../../cli/status';
 import { ApiError, ErrorCode, HEARTBEAT_FILE, type EngineEvent, type SyncStatus } from '../../src/index';
 import type { FileRecord, Session } from '../../src/state/store';
 
+/** Heartbeat and status writes are asynchronous: give a slow CI runner time. */
+const WAIT = { timeout: 5000 };
+
 type Listener = (e: EngineEvent) => void;
 
 /** The engine runSync is given: it does nothing but say what it was asked, and emit what a test tells it to. */
@@ -91,7 +94,7 @@ async function daemon(over: Partial<Parameters<typeof runSync>[0]> = {}): Promis
   let stop = (): void => undefined;
   const stopped = new Promise<void>((resolve) => (stop = resolve));
   const done = runSync(options({ once: false, stop: stopped, heartbeatCheckMs: 15, ...over }));
-  await vi.waitFor(() => expect(logText).toContain('sync started'));
+  await vi.waitFor(() => expect(logText).toContain('sync started'), WAIT);
   return { done, stop };
 }
 
@@ -315,8 +318,8 @@ describe('the daemon: pausing for Obsidian and resuming', () => {
     expect(logLines()).toContain('info: Obsidian is syncing this folder (device "Phone"): waiting until it stops');
     expect((await readStatus(stateDir))!.paused).toMatchObject({ reason: 'Obsidian is syncing this folder (device "Phone")' });
     await rm(join(d, 'active'));
-    await vi.waitFor(() => expect(engine.start).toHaveBeenCalledTimes(1));
-    await vi.waitFor(async () => expect((await readStatus(stateDir))!.paused).toBeNull());
+    await vi.waitFor(() => expect(engine.start).toHaveBeenCalledTimes(1), WAIT);
+    await vi.waitFor(async () => expect((await readStatus(stateDir))!.paused).toBeNull(), WAIT);
     expect(logLines()).toContain('info: Obsidian stopped syncing this folder: resuming with a full check');
     stop();
     expect(await done).toBe(EXIT_OK);
@@ -327,11 +330,11 @@ describe('the daemon: pausing for Obsidian and resuming', () => {
     const { done, stop } = await daemon();
     expect(engine.start).toHaveBeenCalledTimes(1);
     await beat(d, 'Phone');
-    await vi.waitFor(async () => expect((await readStatus(stateDir))!.paused).toMatchObject({ reason: expect.stringContaining('Phone') }));
+    await vi.waitFor(async () => expect((await readStatus(stateDir))!.paused).toMatchObject({ reason: expect.stringContaining('Phone') }), WAIT);
     expect(engine.stop).toHaveBeenCalledTimes(1);
     expect(logLines()).toContain('info: Obsidian is syncing this folder (device "Phone"): pausing');
     await rm(join(d, 'active'));
-    await vi.waitFor(() => expect(engine.start).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(engine.start).toHaveBeenCalledTimes(2), WAIT);
     stop();
     expect(await done).toBe(EXIT_OK);
   });
@@ -356,7 +359,7 @@ describe('the daemon: pausing for Obsidian and resuming', () => {
     engine.stop.mockRejectedValueOnce(new Error('boom'));
     const { done, stop } = await daemon();
     await beat(d, 'Phone');
-    await vi.waitFor(() => expect(logLines()).toContain('error: pausing or resuming for Obsidian: boom'));
+    await vi.waitFor(() => expect(logLines()).toContain('error: pausing or resuming for Obsidian: boom'), WAIT);
     stop();
     expect(await done).toBe(EXIT_OK);
   });
@@ -475,7 +478,7 @@ describe('the daemon: refusing the folder and the setup', () => {
     expect(fakes.openSyncSession).not.toHaveBeenCalled();
   });
 
-  it('does not run the engine over a once run with --once and the network fakes passed on', async () => {
+  it('opens the session for --once without auto-run or a websocket, passing the fetch fake on', async () => {
     const fetch = vi.fn();
     engine.status = 'synced';
     await runSync(options({ fetch: fetch as never, webSocket: (() => undefined) as never }));
