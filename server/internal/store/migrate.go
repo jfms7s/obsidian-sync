@@ -36,54 +36,68 @@ func (s *Store) migrate(ctx context.Context, upTo int) error {
 		return err
 	}
 	for _, m := range migrations {
-		version, name := m.version, m.name
-		if version > upTo {
+		if m.version > upTo {
 			break
 		}
-		var applied int
-		if err := s.db.QueryRowContext(ctx,
-			`SELECT COUNT(*) FROM schema_migrations WHERE version = ?`, version).Scan(&applied); err != nil {
-			return fmt.Errorf("check migration %d: %w", version, err)
-		}
-		if applied > 0 {
-			continue
-		}
-		src, err := migrationFS.ReadFile("migrations/" + name)
-		if err != nil {
-			return fmt.Errorf("read migration %s: %w", name, err)
-		}
-		stmts := splitStatements(string(src))
-		for _, stmt := range stmts {
-			// A ';' anywhere but the end means two statements were merged
-			// into one Exec (see splitStatements).
-			if strings.Count(stmt, ";") > 1 || (strings.Contains(stmt, ";") && !strings.HasSuffix(stmt, ";")) {
-				return fmt.Errorf("migration %s: each statement must end its own line with ';': %.60q", name, stmt)
-			}
-		}
-		err = s.withTx(ctx, func(tx *sql.Tx) error {
-			// Record the version first: the write takes the write lock (see
-			// commitTx), so a second process migrating concurrently waits
-			// here and then finds the version taken, instead of failing on
-			// the migration's own statements.
-			if _, err := tx.ExecContext(ctx,
-				`INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)`, version, s.nowMs()); err != nil {
-				if isUniqueViolation(err) {
-					return errMigrationApplied
-				}
-				return fmt.Errorf("record migration %s: %w", name, err)
-			}
-			for _, stmt := range stmts {
-				if _, err := tx.ExecContext(ctx, stmt); err != nil {
-					return fmt.Errorf("migration %s: %w", name, err)
-				}
-			}
-			return nil
-		})
-		if errors.Is(err, errMigrationApplied) {
-			continue // another process applied it meanwhile
-		}
-		if err != nil {
+		if err := s.applyMigration(ctx, m); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+// applyMigration runs one migration in its own transaction unless it has
+// already been applied, by an earlier run or by another process meanwhile.
+func (s *Store) applyMigration(ctx context.Context, m migration) error {
+	var applied int
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM schema_migrations WHERE version = ?`, m.version).Scan(&applied); err != nil {
+		return fmt.Errorf("check migration %d: %w", m.version, err)
+	}
+	if applied > 0 {
+		return nil
+	}
+	src, err := migrationFS.ReadFile("migrations/" + m.name)
+	if err != nil {
+		return fmt.Errorf("read migration %s: %w", m.name, err)
+	}
+	stmts := splitStatements(string(src))
+	if err := checkStatements(m.name, stmts); err != nil {
+		return err
+	}
+	err = s.withTx(ctx, func(tx *sql.Tx) error { return s.recordAndRun(ctx, tx, m, stmts) })
+	if errors.Is(err, errMigrationApplied) {
+		return nil // another process applied it meanwhile
+	}
+	return err
+}
+
+// checkStatements rejects a statement with a ';' anywhere but the end: two
+// statements were merged into one Exec (see splitStatements).
+func checkStatements(name string, stmts []string) error {
+	for _, stmt := range stmts {
+		if strings.Count(stmt, ";") > 1 || (strings.Contains(stmt, ";") && !strings.HasSuffix(stmt, ";")) {
+			return fmt.Errorf("migration %s: each statement must end its own line with ';': %.60q", name, stmt)
+		}
+	}
+	return nil
+}
+
+// recordAndRun records the version first: the write takes the write lock (see
+// commitTx), so a second process migrating concurrently waits here and then
+// finds the version taken, instead of failing on the migration's own
+// statements.
+func (s *Store) recordAndRun(ctx context.Context, tx *sql.Tx, m migration, stmts []string) error {
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)`, m.version, s.nowMs()); err != nil {
+		if isUniqueViolation(err) {
+			return errMigrationApplied
+		}
+		return fmt.Errorf("record migration %s: %w", m.name, err)
+	}
+	for _, stmt := range stmts {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("migration %s: %w", m.name, err)
 		}
 	}
 	return nil

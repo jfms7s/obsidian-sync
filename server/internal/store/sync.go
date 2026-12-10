@@ -80,101 +80,147 @@ func commitTx(ctx context.Context, tx *sql.Tx, v Version, now int64) (CommitOutc
 	if v.Deleted && len(v.ChunkIDs) > 0 {
 		return CommitOutcome{Reason: CommitInvalid, Detail: "a deletion carries no chunks"}, nil
 	}
-
-	// Take the write lock before reading anything. A deferred transaction
-	// that reads first holds a snapshot; if another connection commits in
-	// the meantime, upgrading to a writer fails at once with "database is
-	// locked" and busy_timeout cannot help. A no-op write waits for the lock
-	// instead and starts the transaction on the latest data.
-	res, err := tx.ExecContext(ctx, `UPDATE vaults SET seq = seq WHERE id = ?`, v.VaultID)
+	if err := lockVault(ctx, tx, v.VaultID); err != nil {
+		return CommitOutcome{}, err
+	}
+	// Each check either rejects the commit (a non-nil outcome), fails (an
+	// error) or lets it go on to the next one.
+	checks := []func(context.Context, *sql.Tx, Version, int64) (*CommitOutcome, error){
+		checkRetry, checkEpoch, checkHead, touchChunks,
+	}
+	for _, check := range checks {
+		out, err := check(ctx, tx, v, now)
+		if err != nil {
+			return CommitOutcome{}, err
+		}
+		if out != nil {
+			return *out, nil
+		}
+	}
+	seq, err := writeVersion(ctx, tx, v, now)
 	if err != nil {
-		return CommitOutcome{}, fmt.Errorf("lock vault: %w", err)
+		return CommitOutcome{}, err
+	}
+	return CommitOutcome{Reason: CommitOK, Seq: seq}, nil
+}
+
+// lockVault takes the write lock before anything is read. A deferred
+// transaction that reads first holds a snapshot; if another connection commits
+// in the meantime, upgrading to a writer fails at once with "database is
+// locked" and busy_timeout cannot help. A no-op write waits for the lock
+// instead and starts the transaction on the latest data.
+func lockVault(ctx context.Context, tx *sql.Tx, vaultID string) error {
+	res, err := tx.ExecContext(ctx, `UPDATE vaults SET seq = seq WHERE id = ?`, vaultID)
+	if err != nil {
+		return fmt.Errorf("lock vault: %w", err)
 	}
 	n, err := res.RowsAffected()
 	if err != nil {
-		return CommitOutcome{}, fmt.Errorf("lock vault: %w", err)
+		return fmt.Errorf("lock vault: %w", err)
 	}
 	if n == 0 {
-		return CommitOutcome{}, ErrNotFound
+		return ErrNotFound
 	}
+	return nil
+}
 
+// checkRetry recognises a version id that is already stored: a retry of a
+// commit that succeeded but whose response was lost is answered with the
+// original seq; any other reuse is invalid.
+func checkRetry(ctx context.Context, tx *sql.Tx, v Version, _ int64) (*CommitOutcome, error) {
 	prev, err := versionTx(ctx, tx, v.VaultID, v.VersionID)
 	switch {
 	case err == nil && sameContent(prev, v):
-		// A retry of a commit that already succeeded but whose response was lost.
-		return CommitOutcome{Reason: CommitOK, Seq: prev.Seq}, nil
+		return &CommitOutcome{Reason: CommitOK, Seq: prev.Seq}, nil
 	case err == nil && !bytes.Equal(prev.FileID, v.FileID):
-		return CommitOutcome{Reason: CommitInvalid, Detail: "version_id is already used by another file"}, nil
+		return &CommitOutcome{Reason: CommitInvalid, Detail: "version_id is already used by another file"}, nil
 	case err == nil:
-		return CommitOutcome{Reason: CommitInvalid, Detail: "version_id reused with different content"}, nil
+		return &CommitOutcome{Reason: CommitInvalid, Detail: "version_id reused with different content"}, nil
 	case !errors.Is(err, sql.ErrNoRows):
-		return CommitOutcome{}, fmt.Errorf("look up version: %w", err)
+		return nil, fmt.Errorf("look up version: %w", err)
 	}
+	return nil, nil
+}
 
+func checkEpoch(ctx context.Context, tx *sql.Tx, v Version, _ int64) (*CommitOutcome, error) {
 	var epoch int
 	if err := tx.QueryRowContext(ctx, `SELECT current_epoch FROM vaults WHERE id = ?`, v.VaultID).Scan(&epoch); err != nil {
-		return CommitOutcome{}, fmt.Errorf("read vault: %w", err)
+		return nil, fmt.Errorf("read vault: %w", err)
 	}
 	if v.Epoch != epoch {
-		return CommitOutcome{Reason: CommitStaleEpoch}, nil
+		return &CommitOutcome{Reason: CommitStaleEpoch}, nil
 	}
+	return nil, nil
+}
 
+// checkHead enforces optimistic concurrency: the client's base must be the
+// file's current head.
+func checkHead(ctx context.Context, tx *sql.Tx, v Version, _ int64) (*CommitOutcome, error) {
 	var head []byte
-	err = tx.QueryRowContext(ctx,
+	err := tx.QueryRowContext(ctx,
 		`SELECT head_version_id FROM files WHERE vault_id = ? AND file_id = ?`, v.VaultID, v.FileID).Scan(&head)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return CommitOutcome{}, fmt.Errorf("read head: %w", err)
+		return nil, fmt.Errorf("read head: %w", err)
 	}
 	fileExists := err == nil
 	if !bytes.Equal(head, v.BaseVersionID) {
-		return CommitOutcome{Reason: CommitConflict, HeadVersionID: head}, nil
+		return &CommitOutcome{Reason: CommitConflict, HeadVersionID: head}, nil
 	}
 	if !fileExists && v.Deleted {
-		return CommitOutcome{Reason: CommitInvalid, Detail: "cannot delete a file the server does not have"}, nil
+		return &CommitOutcome{Reason: CommitInvalid, Detail: "cannot delete a file the server does not have"}, nil
 	}
+	return nil, nil
+}
+
+// touchChunks touches every referenced chunk, which both proves it exists and
+// restarts its garbage-collection grace period.
+func touchChunks(ctx context.Context, tx *sql.Tx, v Version, now int64) (*CommitOutcome, error) {
 	for _, id := range v.ChunkIDs {
-		// Touching a referenced chunk both proves it exists and restarts its
-		// garbage-collection grace period.
 		res, err := tx.ExecContext(ctx,
 			`UPDATE chunks SET touched_at = ? WHERE vault_id = ? AND chunk_id = ?`, now, v.VaultID, id)
 		if err != nil {
-			return CommitOutcome{}, fmt.Errorf("touch chunk: %w", err)
+			return nil, fmt.Errorf("touch chunk: %w", err)
 		}
 		n, err := res.RowsAffected()
 		if err != nil {
-			return CommitOutcome{}, fmt.Errorf("touch chunk: %w", err)
+			return nil, fmt.Errorf("touch chunk: %w", err)
 		}
 		if n == 0 {
-			return CommitOutcome{Reason: CommitMissingChunk}, nil
+			return &CommitOutcome{Reason: CommitMissingChunk}, nil
 		}
 	}
+	return nil, nil
+}
 
+// writeVersion advances the vault seq and records the version, its chunk
+// references and the new file head, returning the assigned seq.
+func writeVersion(ctx context.Context, tx *sql.Tx, v Version, now int64) (int64, error) {
 	var seq int64
 	if err := tx.QueryRowContext(ctx,
 		`UPDATE vaults SET seq = seq + 1 WHERE id = ? RETURNING seq`, v.VaultID).Scan(&seq); err != nil {
-		return CommitOutcome{}, fmt.Errorf("advance seq: %w", err)
+		return 0, fmt.Errorf("advance seq: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO versions (vault_id, version_id, file_id, base_version_id, epoch, enc_meta, size, deleted, device_id, created_at, seq)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		v.VaultID, v.VersionID, v.FileID, nonNil(v.BaseVersionID), v.Epoch, v.EncMeta, v.Size, boolInt(v.Deleted),
 		v.DeviceID, now, seq); err != nil {
-		return CommitOutcome{}, fmt.Errorf("insert version: %w", err)
+		return 0, fmt.Errorf("insert version: %w", err)
 	}
 	for i, id := range v.ChunkIDs {
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO version_chunks (vault_id, version_id, idx, chunk_id) VALUES (?, ?, ?, ?)`,
 			v.VaultID, v.VersionID, i, id); err != nil {
-			return CommitOutcome{}, fmt.Errorf("insert chunk ref: %w", err)
+			return 0, fmt.Errorf("insert chunk ref: %w", err)
 		}
 	}
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO files (vault_id, file_id, head_version_id) VALUES (?, ?, ?)
 		 ON CONFLICT (vault_id, file_id) DO UPDATE SET head_version_id = excluded.head_version_id`,
 		v.VaultID, v.FileID, v.VersionID); err != nil {
-		return CommitOutcome{}, fmt.Errorf("set head: %w", err)
+		return 0, fmt.Errorf("set head: %w", err)
 	}
-	return CommitOutcome{Reason: CommitOK, Seq: seq}, nil
+	return seq, nil
 }
 
 // versionTx reads one version and its ordered chunk list inside tx.
