@@ -236,17 +236,13 @@ func readiness(backends ...any) func(context.Context) error {
 
 func (a *App) Close() error { return a.Store.Close() }
 
-// Serve runs HTTP on ln and the maintenance jobs until ctx ends, then shuts
-// down gracefully. If the listener fails first, Serve still shuts down the
-// same way before returning that error.
-func (a *App) Serve(ctx context.Context, ln net.Listener) error {
-	return a.ServeWithMetrics(ctx, ln, nil)
-}
-
-// ServeWithMetrics is Serve, plus GET /metrics on metricsLn (nil: none) when
-// metrics are on, and /debug/pprof/ there too when profiling is on. The
-// metrics server has nothing else, and it stops with the API server. It has
-// no write timeout, so a CPU profile can stream for its full duration.
+// ServeWithMetrics runs HTTP on ln and the maintenance jobs until ctx ends,
+// then shuts down gracefully. If the listener fails first, it still shuts
+// down the same way before returning that error. When metrics are on it also
+// serves GET /metrics on metricsLn (nil: none), and /debug/pprof/ there too
+// when profiling is on. The metrics server has nothing else, and it stops
+// with the API server. It has no write timeout, so a CPU profile can stream
+// for its full duration.
 func (a *App) ServeWithMetrics(ctx context.Context, ln, metricsLn net.Listener) error {
 	if metricsLn != nil && a.Metrics == nil {
 		metricsLn.Close()

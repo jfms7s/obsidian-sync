@@ -63,7 +63,7 @@ func TestMetricsOffByDefault(t *testing.T) {
 	ln, _ := net.Listen("tcp", "127.0.0.1:0")
 	ctx, stop := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- a.Serve(ctx, ln) }()
+	go func() { done <- a.ServeWithMetrics(ctx, ln, nil) }()
 	if status, _ := get(t, "http://"+ln.Addr().String()+"/metrics"); status != 404 {
 		t.Fatalf("GET /metrics on the API = %d, want 404", status)
 	}

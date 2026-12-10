@@ -282,7 +282,7 @@ func TestServeReturnsListenerError(t *testing.T) {
 	}
 	ln.Close()
 	done := make(chan error, 1)
-	go func() { done <- a.Serve(context.Background(), ln) }()
+	go func() { done <- a.ServeWithMetrics(context.Background(), ln, nil) }()
 	select {
 	case err := <-done:
 		if err == nil {
