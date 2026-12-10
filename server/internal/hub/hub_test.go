@@ -175,6 +175,44 @@ func pingFrame(n uint64) *obsyncv1.ClientFrame {
 	return &obsyncv1.ClientFrame{Frame: &obsyncv1.ClientFrame_Ping{Ping: &obsyncv1.Ping{Nonce: n}}}
 }
 
+func (e *env) publish(vaultID string, seq int64) {
+	e.t.Helper()
+	if err := e.bus.Publish(ctx, bus.Notify{VaultID: vaultID, Seq: seq}); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+func (e *env) revokeDevice() {
+	e.t.Helper()
+	if err := e.st.RevokeDevice(ctx, e.dev.UserID, e.dev.ID); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+// expectNotifySeq reads the next frame and fails unless it is a notify with
+// the given seq; what names it in the failure message.
+func expectNotifySeq(t *testing.T, c *websocket.Conn, seq uint64, what string) {
+	t.Helper()
+	if n := recv(t, c).GetNotify(); n.GetSeq() != seq {
+		t.Fatalf("%s = %v", what, n)
+	}
+}
+
+// expectInitialNotifies reads one notify per vault ID, in any order, and fails
+// unless every given vault got one.
+func expectInitialNotifies(t *testing.T, c *websocket.Conn, vaultIDs ...string) {
+	t.Helper()
+	got := map[string]bool{}
+	for range vaultIDs {
+		got[recv(t, c).GetNotify().GetVaultId()] = true
+	}
+	for _, id := range vaultIDs {
+		if !got[id] {
+			t.Fatalf("initial notifies for %v", got)
+		}
+	}
+}
+
 func (e *env) authed() *websocket.Conn {
 	e.t.Helper()
 	c := e.dial()
@@ -207,12 +245,8 @@ func TestSubscribeSendsCurrentSeqThenLiveNotifies(t *testing.T) {
 	if n := recv(t, c).GetNotify(); n.GetVaultId() != e.vault.ID || n.GetSeq() != 0 {
 		t.Fatalf("initial notify = %v", n)
 	}
-	if err := e.bus.Publish(ctx, bus.Notify{VaultID: e.vault.ID, Seq: 5}); err != nil {
-		t.Fatal(err)
-	}
-	if n := recv(t, c).GetNotify(); n.GetSeq() != 5 {
-		t.Fatalf("live notify = %v", n)
-	}
+	e.publish(e.vault.ID, 5)
+	expectNotifySeq(t, c, 5, "live notify")
 }
 
 func TestSubscribeToForeignVault(t *testing.T) {
@@ -237,9 +271,7 @@ func TestPingRevalidatesToken(t *testing.T) {
 	if f := recv(t, c); f.GetPong().GetNonce() != 7 {
 		t.Fatalf("frame = %v", f)
 	}
-	if err := e.st.RevokeDevice(ctx, e.dev.UserID, e.dev.ID); err != nil {
-		t.Fatal(err)
-	}
+	e.revokeDevice()
 	send(t, c, pingFrame(8))
 	if f := recv(t, c); f.GetError().GetCode() != apperr.DeviceRevoked {
 		t.Fatalf("frame = %v", f)
@@ -264,19 +296,11 @@ func TestSubscribeDeduplicatesVaultIDs(t *testing.T) {
 	if n := recv(t, c).GetNotify(); n.GetVaultId() != e.vault.ID || n.GetSeq() != 0 {
 		t.Fatalf("initial notify = %v", n)
 	}
-	if err := e.bus.Publish(ctx, bus.Notify{VaultID: e.vault.ID, Seq: 5}); err != nil {
-		t.Fatal(err)
-	}
-	if n := recv(t, c).GetNotify(); n.GetSeq() != 5 {
-		t.Fatalf("live notify = %v", n)
-	}
+	e.publish(e.vault.ID, 5)
+	expectNotifySeq(t, c, 5, "live notify")
 	expectPongNext(t, c, 1)
-	if err := e.bus.Publish(ctx, bus.Notify{VaultID: e.vault.ID, Seq: 6}); err != nil {
-		t.Fatal(err)
-	}
-	if n := recv(t, c).GetNotify(); n.GetSeq() != 6 {
-		t.Fatalf("live notify = %v", n)
-	}
+	e.publish(e.vault.ID, 6)
+	expectNotifySeq(t, c, 6, "live notify")
 	expectPongNext(t, c, 2)
 }
 
@@ -284,20 +308,12 @@ func TestResubscribeReplacesExistingSubscription(t *testing.T) {
 	e := newEnv(t)
 	c := e.authed()
 	send(t, c, subscribeFrame(e.vault.ID))
-	if n := recv(t, c).GetNotify(); n.GetSeq() != 0 {
-		t.Fatalf("initial notify = %v", n)
-	}
+	expectNotifySeq(t, c, 0, "initial notify")
 	send(t, c, subscribeFrame(e.vault.ID))
-	if n := recv(t, c).GetNotify(); n.GetSeq() != 0 {
-		t.Fatalf("re-subscribe notify = %v", n)
-	}
+	expectNotifySeq(t, c, 0, "re-subscribe notify")
 	expectPongNext(t, c, 1)
-	if err := e.bus.Publish(ctx, bus.Notify{VaultID: e.vault.ID, Seq: 5}); err != nil {
-		t.Fatal(err)
-	}
-	if n := recv(t, c).GetNotify(); n.GetSeq() != 5 {
-		t.Fatalf("live notify = %v", n)
-	}
+	e.publish(e.vault.ID, 5)
+	expectNotifySeq(t, c, 5, "live notify")
 	expectPongNext(t, c, 2)
 }
 
@@ -322,16 +338,10 @@ func TestRevokedSilentSocketStopsGettingNotifies(t *testing.T) {
 	e := newEnvOpts(t, hub.Options{IdleTimeout: 300 * time.Millisecond})
 	c := e.authed()
 	send(t, c, subscribeFrame(e.vault.ID))
-	if n := recv(t, c).GetNotify(); n.GetSeq() != 0 {
-		t.Fatalf("initial notify = %v", n)
-	}
-	if err := e.st.RevokeDevice(ctx, e.dev.UserID, e.dev.ID); err != nil {
-		t.Fatal(err)
-	}
+	expectNotifySeq(t, c, 0, "initial notify")
+	e.revokeDevice()
 	time.Sleep(500 * time.Millisecond)
-	if err := e.bus.Publish(ctx, bus.Notify{VaultID: e.vault.ID, Seq: 5}); err != nil {
-		t.Fatal(err)
-	}
+	e.publish(e.vault.ID, 5)
 	expectClosed(t, c)
 }
 
@@ -339,23 +349,13 @@ func TestNotifiesAreMonotonic(t *testing.T) {
 	e := newEnv(t)
 	c := e.authed()
 	send(t, c, subscribeFrame(e.vault.ID))
-	if n := recv(t, c).GetNotify(); n.GetSeq() != 0 {
-		t.Fatalf("initial notify = %v", n)
-	}
+	expectNotifySeq(t, c, 0, "initial notify")
 	// A stale publish (not higher than what was already sent) is dropped.
-	if err := e.bus.Publish(ctx, bus.Notify{VaultID: e.vault.ID, Seq: 0}); err != nil {
-		t.Fatal(err)
-	}
+	e.publish(e.vault.ID, 0)
 	time.Sleep(50 * time.Millisecond)
-	if err := e.bus.Publish(ctx, bus.Notify{VaultID: e.vault.ID, Seq: 3}); err != nil {
-		t.Fatal(err)
-	}
-	if n := recv(t, c).GetNotify(); n.GetSeq() != 3 {
-		t.Fatalf("notify = %v, want seq 3", n)
-	}
-	if err := e.bus.Publish(ctx, bus.Notify{VaultID: e.vault.ID, Seq: 2}); err != nil {
-		t.Fatal(err)
-	}
+	e.publish(e.vault.ID, 3)
+	expectNotifySeq(t, c, 3, "notify")
+	e.publish(e.vault.ID, 2)
 	expectPongNext(t, c, 1)
 }
 
@@ -395,12 +395,8 @@ func TestSubscribeRevalidatesToken(t *testing.T) {
 	e := newEnv(t)
 	c := e.authed()
 	send(t, c, subscribeFrame(e.vault.ID))
-	if n := recv(t, c).GetNotify(); n.GetSeq() != 0 {
-		t.Fatalf("initial notify = %v", n)
-	}
-	if err := e.st.RevokeDevice(ctx, e.dev.UserID, e.dev.ID); err != nil {
-		t.Fatal(err)
-	}
+	expectNotifySeq(t, c, 0, "initial notify")
+	e.revokeDevice()
 	send(t, c, subscribeFrame(e.vault.ID))
 	if f := recv(t, c); f.GetError().GetCode() != apperr.DeviceRevoked {
 		t.Fatalf("frame = %v", f)
@@ -417,13 +413,7 @@ func TestPingDropsSubscriptionsToVaultsNoLongerAccessible(t *testing.T) {
 	other := storetest.SeedVault(t, e.st, e.dev.UserID)
 	c := e.authed()
 	send(t, c, subscribeFrame(e.vault.ID, other.ID))
-	got := map[string]bool{}
-	for i := 0; i < 2; i++ {
-		got[recv(t, c).GetNotify().GetVaultId()] = true
-	}
-	if !got[e.vault.ID] || !got[other.ID] {
-		t.Fatalf("initial notifies for %v", got)
-	}
+	expectInitialNotifies(t, c, e.vault.ID, other.ID)
 	e.vaults.revoke(e.vault.ID)
 	send(t, c, pingFrame(1))
 	if f := recv(t, c).GetError(); f.GetCode() != apperr.VaultNotFound || f.GetMessage() != "vault not found" {
@@ -432,12 +422,8 @@ func TestPingDropsSubscriptionsToVaultsNoLongerAccessible(t *testing.T) {
 	if f := recv(t, c); f.GetPong().GetNonce() != 1 {
 		t.Fatalf("frame = %v, want pong 1", f)
 	}
-	if err := e.bus.Publish(ctx, bus.Notify{VaultID: e.vault.ID, Seq: 5}); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.bus.Publish(ctx, bus.Notify{VaultID: other.ID, Seq: 3}); err != nil {
-		t.Fatal(err)
-	}
+	e.publish(e.vault.ID, 5)
+	e.publish(other.ID, 3)
 	if n := recv(t, c).GetNotify(); n.GetVaultId() != other.ID || n.GetSeq() != 3 {
 		t.Fatalf("notify = %v, want only the still-accessible vault", n)
 	}
@@ -451,14 +437,10 @@ func TestSubscribeIsRateLimited(t *testing.T) {
 	e := newEnvOpts(t, hub.Options{MinSubscribeInterval: 300 * time.Millisecond})
 	c := e.authed()
 	send(t, c, subscribeFrame(e.vault.ID))
-	if n := recv(t, c).GetNotify(); n.GetSeq() != 0 {
-		t.Fatalf("initial notify = %v", n)
-	}
+	expectNotifySeq(t, c, 0, "initial notify")
 	time.Sleep(350 * time.Millisecond)
 	send(t, c, subscribeFrame(e.vault.ID))
-	if n := recv(t, c).GetNotify(); n.GetSeq() != 0 {
-		t.Fatalf("paced re-subscribe notify = %v", n)
-	}
+	expectNotifySeq(t, c, 0, "paced re-subscribe notify")
 	send(t, c, subscribeFrame(e.vault.ID))
 	if f := recv(t, c); f.GetError().GetCode() != apperr.RateLimited {
 		t.Fatalf("frame = %v, want RATE_LIMITED", f)
@@ -485,9 +467,7 @@ func TestMembershipRecheckIsThrottled(t *testing.T) {
 	e := newEnvOpts(t, hub.Options{MinSubscribeInterval: time.Nanosecond, MembershipRecheckInterval: 300 * time.Millisecond})
 	c := e.authed()
 	send(t, c, subscribeFrame(e.vault.ID))
-	if n := recv(t, c).GetNotify(); n.GetSeq() != 0 {
-		t.Fatalf("initial notify = %v", n)
-	}
+	expectNotifySeq(t, c, 0, "initial notify")
 	expectPongNext(t, c, 1) // first ping rechecks
 	base := e.vaults.callCount()
 	for i := uint64(2); i < 12; i++ {
@@ -518,9 +498,7 @@ func TestTokenRecheckIsThrottled(t *testing.T) {
 	if n := e.lookups.n.Load() - base; n > 1 {
 		t.Fatalf("%d token lookups for 100 pings within the interval, want at most 1", n)
 	}
-	if err := e.st.RevokeDevice(ctx, e.dev.UserID, e.dev.ID); err != nil {
-		t.Fatal(err)
-	}
+	e.revokeDevice()
 	time.Sleep(1100 * time.Millisecond)
 	send(t, c, pingFrame(200))
 	if f := recv(t, c); f.GetError().GetCode() != apperr.DeviceRevoked {
