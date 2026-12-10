@@ -45,7 +45,13 @@ func expectMemberView(t *testing.T, st *store.Store, clk *storetest.Clock, v sto
 	}
 	_, err = st.VaultForMember(ctx, v.ID, otherID)
 	expectNotFound(t, err, "non-member")
+	expectVaultList(t, st, v, ownerID, otherID)
+}
 
+// expectVaultList checks that the owner lists the vault and the other user
+// does not.
+func expectVaultList(t *testing.T, st *store.Store, v store.Vault, ownerID, otherID string) {
+	t.Helper()
 	list, err := st.ListVaults(ctx, ownerID)
 	if err != nil || len(list) != 1 || list[0].ID != v.ID {
 		t.Fatalf("list = %+v, err %v", list, err)

@@ -126,6 +126,12 @@ func (f *syncFlow) commitFirstVersion() {
 
 func (f *syncFlow) checkChangesAndHeads() {
 	f.t.Helper()
+	f.checkChanges()
+	f.checkHeads()
+}
+
+func (f *syncFlow) checkChanges() {
+	f.t.Helper()
 	var changes obsyncv1.ChangesResponse
 	f.e.do("GET", f.base+"/changes?since=0", f.token, nil, &changes)
 	if len(changes.Versions) != 1 || changes.More || changes.VaultSeq != 1 {
@@ -135,6 +141,10 @@ func (f *syncFlow) checkChangesAndHeads() {
 	if !bytes.Equal(got.VersionId, f.v1) || got.DeviceId != f.deviceID || len(got.ChunkIds) != 1 || got.Size != 10 || got.Seq != 1 {
 		f.t.Fatalf("version = %v", got)
 	}
+}
+
+func (f *syncFlow) checkHeads() {
+	f.t.Helper()
 	var heads obsyncv1.HeadsResponse
 	f.e.do("GET", f.base+"/heads", f.token, nil, &heads)
 	if len(heads.Heads) != 1 || !bytes.Equal(heads.Heads[0].VersionId, f.v1) {
