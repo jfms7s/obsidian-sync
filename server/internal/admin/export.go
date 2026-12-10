@@ -76,45 +76,80 @@ type MissingChunk struct {
 	BlobKey string `json:"blob_key"`
 }
 
-// export writes a backup that obsync serve can start from (--out), or
-// removes old ones (--prune).
-func export(ctx context.Context, args []string, d Deps) error {
+// exportOptions are export's parsed flags.
+type exportOptions struct {
+	out     string
+	copyAll bool
+	wait    time.Duration
+	prune   string
+	keep    int
+}
+
+func parseExportOptions(args []string) (exportOptions, error) {
 	fs := flag.NewFlagSet("export", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	out := fs.String("out", "", "")
-	copyAll := fs.Bool("copy", false, "")
-	wait := fs.Duration("wait", 2*time.Minute, "")
-	prune := fs.String("prune", "", "")
-	keep := fs.Int("keep", -1, "")
+	var o exportOptions
+	fs.StringVar(&o.out, "out", "", "")
+	fs.BoolVar(&o.copyAll, "copy", false, "")
+	fs.DurationVar(&o.wait, "wait", 2*time.Minute, "")
+	fs.StringVar(&o.prune, "prune", "", "")
+	fs.IntVar(&o.keep, "keep", -1, "")
 	if err := fs.Parse(args); err != nil || fs.NArg() > 0 {
+		return exportOptions{}, errUsage
+	}
+	return o, nil
+}
+
+// checkPrune validates the flags of a --prune run.
+func (o exportOptions) checkPrune() error {
+	if o.out != "" || o.copyAll {
 		return errUsage
 	}
-	if *prune != "" {
-		if *out != "" || *copyAll {
-			return errUsage
-		}
-		if *keep < 1 {
-			return errors.New("--prune needs --keep N, the number of newest exports to keep (at least 1)")
-		}
-		return exportPrune(*prune, *keep, d)
+	if o.keep < 1 {
+		return errors.New("--prune needs --keep N, the number of newest exports to keep (at least 1)")
 	}
-	if *keep != -1 {
-		return errUsage
+	return nil
+}
+
+// checkExport validates the flags of a writing run, and that d can export.
+func (o exportOptions) checkExport(d Deps) (blobFiles, error) {
+	if o.keep != -1 {
+		return nil, errUsage
 	}
-	if *out == "" {
-		return errors.New("--out DIR is required: the new export's directory")
+	if o.out == "" {
+		return nil, errors.New("--out DIR is required: the new export's directory")
 	}
 	if !strings.HasPrefix(d.DatabaseURL, "file:") {
-		return errors.New("export needs the local database file; for a libsql:// or http(s):// database, back it up on the database server")
+		return nil, errors.New("export needs the local database file; for a libsql:// or http(s):// database, back it up on the database server")
 	}
 	files, ok := d.Blobs.(blobFiles)
 	if !ok {
-		return errors.New("export needs the fs blob backend")
+		return nil, errors.New("export needs the fs blob backend")
 	}
 	if d.OpenSnapshot == nil {
-		return errors.New("export is not available")
+		return nil, errors.New("export is not available")
 	}
-	return exportTo(ctx, *out, *copyAll, *wait, files, d)
+	return files, nil
+}
+
+// export writes a backup that obsync serve can start from (--out), or
+// removes old ones (--prune).
+func export(ctx context.Context, args []string, d Deps) error {
+	o, err := parseExportOptions(args)
+	if err != nil {
+		return err
+	}
+	if o.prune != "" {
+		if err := o.checkPrune(); err != nil {
+			return err
+		}
+		return exportPrune(o.prune, o.keep, d)
+	}
+	files, err := o.checkExport(d)
+	if err != nil {
+		return err
+	}
+	return exportTo(ctx, o.out, o.copyAll, o.wait, files, d)
 }
 
 func exportTo(ctx context.Context, out string, copyAll bool, wait time.Duration, files blobFiles, d Deps) (err error) {
@@ -132,25 +167,11 @@ func exportTo(ctx context.Context, out string, copyAll bool, wait time.Duration,
 	}()
 
 	holder := "export-" + ids.New()
-	if err := acquireExportLease(ctx, d.Store, holder, wait); err != nil {
+	ctx, release, err := holdExportLease(ctx, d, holder, wait)
+	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
-	renewDone := make(chan struct{})
-	go func() {
-		defer close(renewDone)
-		renewExportLease(ctx, d.Store, holder, cancel)
-	}()
-	defer func() {
-		cancel(nil)
-		<-renewDone
-		rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer rcancel()
-		if rerr := d.Store.ReleaseLease(rctx, jobs.LeaseName, holder); rerr != nil {
-			fmt.Fprintf(d.Stdout, "warning: could not release the maintenance lease (it expires in %s): %v\n", exportLeaseTTL, rerr)
-		}
-	}()
+	defer release()
 
 	dbPath := filepath.Join(out, "meta.db")
 	if err := d.Store.Snapshot(ctx, dbPath); err != nil {
@@ -162,52 +183,113 @@ func exportTo(ctx context.Context, out string, copyAll bool, wait time.Duration,
 	}
 
 	m := Manifest{ServerVersion: d.Version, CreatedAt: now(d).UTC().Format(time.RFC3339), ExportCounts: counts, Missing: []MissingChunk{}}
-	link := d.Link
-	if link == nil {
-		link = os.Link
-	}
-	blobRoot := filepath.Join(out, "blobs")
-	dirs := map[string]bool{blobRoot: true}
-	if err := os.Mkdir(blobRoot, 0o700); err != nil {
-		return fmt.Errorf("create %s: %w", blobRoot, err)
-	}
-	toldCrossFS := false
-	for _, r := range refs {
-		if err := ctx.Err(); err != nil {
-			return exportErr(ctx, err)
-		}
-		src, err := files.Path(r.BlobKey)
-		if err != nil {
-			return err
-		}
-		dst := filepath.Join(blobRoot, filepath.FromSlash(r.BlobKey))
-		if err := mkdirs(blobRoot, filepath.Dir(dst), dirs); err != nil {
-			return err
-		}
-		linked, err := placeBlob(src, dst, copyAll, link)
-		switch {
-		case errors.Is(err, fs.ErrNotExist):
-			m.Missing = append(m.Missing, MissingChunk{VaultID: r.VaultID, ChunkID: hex.EncodeToString(r.ChunkID), BlobKey: r.BlobKey})
-			continue
-		case err != nil:
-			return err
-		}
-		if linked {
-			m.Linked++
-			continue
-		}
-		m.Copied++
-		if !copyAll && !toldCrossFS {
-			toldCrossFS = true
-			fmt.Fprintln(d.Stdout, "the export is on another filesystem than the blobs: copying them instead of linking")
-		}
-	}
-	if err := syncDirs(dirs); err != nil {
+	if err := linkBlobs(ctx, out, refs, copyAll, files, d, &m); err != nil {
 		return err
 	}
 	if err := writeManifest(out, m); err != nil {
 		return err
 	}
+	return reportExport(d, out, m)
+}
+
+// holdExportLease takes the maintenance lease and keeps it renewed. The
+// returned context ends if the lease is lost; release stops the renewal and
+// gives the lease back.
+func holdExportLease(ctx context.Context, d Deps, holder string, wait time.Duration) (context.Context, func(), error) {
+	if err := acquireExportLease(ctx, d.Store, holder, wait); err != nil {
+		return ctx, nil, err
+	}
+	ctx, cancel := context.WithCancelCause(ctx)
+	renewDone := make(chan struct{})
+	go func() {
+		defer close(renewDone)
+		renewExportLease(ctx, d.Store, holder, cancel)
+	}()
+	release := func() {
+		cancel(nil)
+		<-renewDone
+		rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer rcancel()
+		if rerr := d.Store.ReleaseLease(rctx, jobs.LeaseName, holder); rerr != nil {
+			fmt.Fprintf(d.Stdout, "warning: could not release the maintenance lease (it expires in %s): %v\n", exportLeaseTTL, rerr)
+		}
+	}
+	return ctx, release, nil
+}
+
+// blobLinker places the export's blobs, recording what it did in m.
+type blobLinker struct {
+	root        string
+	dirs        map[string]bool
+	copyAll     bool
+	link        func(oldname, newname string) error
+	files       blobFiles
+	stdout      io.Writer
+	m           *Manifest
+	toldCrossFS bool
+}
+
+// linkBlobs hard-links (or copies) every referenced blob into out/blobs.
+func linkBlobs(ctx context.Context, out string, refs []store.ChunkRef, copyAll bool, files blobFiles, d Deps, m *Manifest) error {
+	link := d.Link
+	if link == nil {
+		link = os.Link
+	}
+	b := &blobLinker{
+		root: filepath.Join(out, "blobs"), copyAll: copyAll, link: link, files: files, stdout: d.Stdout, m: m,
+	}
+	b.dirs = map[string]bool{b.root: true}
+	if err := os.Mkdir(b.root, 0o700); err != nil {
+		return fmt.Errorf("create %s: %w", b.root, err)
+	}
+	for _, r := range refs {
+		if err := ctx.Err(); err != nil {
+			return exportErr(ctx, err)
+		}
+		if err := b.place(r); err != nil {
+			return err
+		}
+	}
+	return syncDirs(b.dirs)
+}
+
+func (b *blobLinker) place(r store.ChunkRef) error {
+	src, err := b.files.Path(r.BlobKey)
+	if err != nil {
+		return err
+	}
+	dst := filepath.Join(b.root, filepath.FromSlash(r.BlobKey))
+	if err := mkdirs(b.root, filepath.Dir(dst), b.dirs); err != nil {
+		return err
+	}
+	linked, err := placeBlob(src, dst, b.copyAll, b.link)
+	if errors.Is(err, fs.ErrNotExist) {
+		b.m.Missing = append(b.m.Missing, MissingChunk{VaultID: r.VaultID, ChunkID: hex.EncodeToString(r.ChunkID), BlobKey: r.BlobKey})
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	b.count(linked)
+	return nil
+}
+
+func (b *blobLinker) count(linked bool) {
+	if linked {
+		b.m.Linked++
+		return
+	}
+	b.m.Copied++
+	if !b.copyAll && !b.toldCrossFS {
+		b.toldCrossFS = true
+		fmt.Fprintln(b.stdout, "the export is on another filesystem than the blobs: copying them instead of linking")
+	}
+}
+
+// reportExport prints the summary; blobs the live store had lost make the
+// run exit with ExitMissingBlobs.
+func reportExport(d Deps, out string, m Manifest) error {
+	counts := m.ExportCounts
 	fmt.Fprintf(d.Stdout, "exported %s, %s, %s and %s (%d bytes; %d linked, %d copied) to %s\n",
 		plural(int(counts.Users), "user"), plural(int(counts.Vaults), "vault"), plural(int(counts.Versions), "version"),
 		plural(int(counts.Chunks), "chunk"), counts.ChunkBytes, m.Linked, m.Copied, out)
