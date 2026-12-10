@@ -47,39 +47,60 @@ export async function lockHolder(dir: string): Promise<number | null> {
   return Number.isInteger(pid) && pid > 0 && pid !== process.pid && (await alive(pid)) ? pid : null;
 }
 
+/** A file of its own holding this process's pid, for linkThenDrop. */
+async function writePidFile(dir: string): Promise<string> {
+  const tmp = join(dir, `.lock-${process.pid}-${randomBytes(4).toString('hex')}`);
+  const fh = await open(tmp, 'wx', 0o600);
+  try {
+    await fh.writeFile(`${process.pid}\n`);
+  } finally {
+    await fh.close();
+  }
+  return tmp;
+}
+
+/** Links tmp to the lock's name (EEXIST if the lock exists), then removes tmp either way. */
+async function linkThenDrop(tmp: string, file: string): Promise<void> {
+  try {
+    await link(tmp, file);
+  } finally {
+    await unlink(tmp).catch(() => undefined);
+  }
+}
+
+/** The release of a lock taken: runs once, and removes only a lock that still names this process. */
+function releaser(file: string): () => Promise<void> {
+  let released = false;
+  return async () => {
+    if (released) return;
+    released = true;
+    if ((await readFile(file, 'utf8').catch(() => '')).trim() === String(process.pid)) await unlink(file).catch(() => undefined);
+  };
+}
+
+/** The lock exists: StateLockedError if a live process holds it, else removes it (its process is gone). */
+async function clearStaleLock(dir: string, file: string): Promise<void> {
+  const before = await readFile(file, 'utf8').catch(() => null);
+  const holder = await lockHolder(dir);
+  if (holder !== null) throw new StateLockedError(holder);
+  // Removed only while it still names that process, so a lock another process has just
+  // taken over is not removed from under it.
+  if (before !== null && (await readFile(file, 'utf8').catch(() => null)) === before) await unlink(file).catch(() => undefined);
+}
+
 /** Takes the lock (StateLockedError if a live process holds it); resolves with its release. */
 export async function acquireLock(dir: string): Promise<() => Promise<void>> {
   const file = join(dir, LOCK_FILE);
   for (let attempt = 0; attempt < 3; attempt++) {
     // The pid goes into a file of its own, which is then linked to the lock's name; that fails
     // if the lock exists. So nobody ever sees a lock file without its pid.
-    const tmp = join(dir, `.lock-${process.pid}-${randomBytes(4).toString('hex')}`);
-    const fh = await open(tmp, 'wx', 0o600);
+    const tmp = await writePidFile(dir);
     try {
-      await fh.writeFile(`${process.pid}\n`);
-    } finally {
-      await fh.close();
-    }
-    try {
-      try {
-        await link(tmp, file);
-      } finally {
-        await unlink(tmp).catch(() => undefined);
-      }
-      let released = false;
-      return async () => {
-        if (released) return;
-        released = true;
-        if ((await readFile(file, 'utf8').catch(() => '')).trim() === String(process.pid)) await unlink(file).catch(() => undefined);
-      };
+      await linkThenDrop(tmp, file);
+      return releaser(file);
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
-      const before = await readFile(file, 'utf8').catch(() => null);
-      const holder = await lockHolder(dir);
-      if (holder !== null) throw new StateLockedError(holder);
-      // Stale (its process is gone): removed only while it still names that process, so a
-      // lock another process has just taken over is not removed from under it.
-      if (before !== null && (await readFile(file, 'utf8').catch(() => null)) === before) await unlink(file).catch(() => undefined);
+      await clearStaleLock(dir, file);
     }
   }
   throw new Error(`cannot take ${file}`);

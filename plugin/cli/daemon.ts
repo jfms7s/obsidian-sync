@@ -60,39 +60,57 @@ const inside = (child: string, parent: string): boolean => {
  * (--only) its messages name no folder.
  */
 export async function boundFolder(o: SyncOptions, hidePaths: boolean): Promise<{ dir: string; only: string[] | null }> {
+  const dir = await resolveFolders(o, hidePaths);
+  const bound = await o.ps.state.getSetting<string | null>(VAULT_DIR_SETTING, null);
+  const folder = hidePaths ? 'the vault folder' : dir;
+  const only = bound === null ? await bindFirstFolder(o, dir, folder, hidePaths) : await checkBoundFolder(o, bound, dir, folder, hidePaths);
+  await syncMarker(dir, only);
+  return { dir, only };
+}
+
+/** A path for a message, with the space that follows it; nothing when paths are hidden. */
+const named = (path: string, hidePaths: boolean): string => (hidePaths ? '' : `${path} `);
+
+/** The vault folder's real path; it must exist and must not hold the state directory. */
+async function resolveFolders(o: SyncOptions, hidePaths: boolean): Promise<string> {
   // Each of these needs a person (exit 2): restarting the unit would not help.
   let dir: string;
   try {
     dir = await realpath(o.vaultDir);
   } catch {
-    throw new CliError(`the vault folder ${hidePaths ? '' : `${o.vaultDir} `}does not exist (a disk not mounted?)`, EXIT_NEEDS_SETUP);
+    throw new CliError(`the vault folder ${named(o.vaultDir, hidePaths)}does not exist (a disk not mounted?)`, EXIT_NEEDS_SETUP);
   }
   const stateDir = await realpath(o.ps.dir);
-  if (inside(stateDir, dir)) throw new CliError(`the state directory ${hidePaths ? '' : `${o.ps.dir} `}is inside the vault folder: it holds the keys and must not be synced`, EXIT_NEEDS_SETUP);
-  const bound = await o.ps.state.getSetting<string | null>(VAULT_DIR_SETTING, null);
-  const folder = hidePaths ? 'the vault folder' : dir;
-  let only: string[] | null;
-  if (bound === null) {
-    if (!o.init) throw new CliError(`this state has not synced a folder yet: check that ${hidePaths ? '--vault-dir names' : `${dir} is`} the vault folder, then run the first sync with --init`, EXIT_NEEDS_SETUP);
-    // The state's records are of every folder: a list now would leave them with no file on disk.
-    if (o.only !== null && (await o.ps.state.allFiles()).length > 0) {
-      throw new CliError('this state has synced every folder before: use --name for a new state to sync only some folders', EXIT_NEEDS_SETUP);
-    }
-    await o.ps.state.setSetting(VAULT_DIR_SETTING, dir);
-    await o.ps.state.setSetting(ONLY_SETTING, o.only);
-    await o.ps.save();
-    o.log.info(`syncing ${folder} from now on${o.only ? `, only ${o.only.length} folder${o.only.length === 1 ? '' : 's'}` : ''}`);
-    only = o.only;
-  } else {
-    if (bound !== dir) throw new CliError(hidePaths ? 'this state syncs another folder; use --name for another vault folder' : `this state syncs ${bound}, not ${dir}; use --name for another vault folder`, EXIT_NEEDS_SETUP);
-    await checkNotEmptied(o.ps, dir, folder);
-    only = await o.ps.state.getSetting<string[] | null>(ONLY_SETTING, null);
-    if (o.only !== null && (only === null || !sameFolders(o.only, only))) {
-      throw new CliError('this state was set up with another --only list; see obsync-cli status', EXIT_NEEDS_SETUP);
-    }
+  if (inside(stateDir, dir)) throw new CliError(`the state directory ${named(o.ps.dir, hidePaths)}is inside the vault folder: it holds the keys and must not be synced`, EXIT_NEEDS_SETUP);
+  return dir;
+}
+
+const onlySummary = (only: string[] | null): string => (only ? `, only ${only.length} folder${only.length === 1 ? '' : 's'}` : '');
+
+/** The first sync of a state (--init): records the folder and the --only list, and returns the list. */
+async function bindFirstFolder(o: SyncOptions, dir: string, folder: string, hidePaths: boolean): Promise<string[] | null> {
+  const which = hidePaths ? '--vault-dir names' : dir + ' is';
+  if (!o.init) throw new CliError(`this state has not synced a folder yet: check that ${which} the vault folder, then run the first sync with --init`, EXIT_NEEDS_SETUP);
+  // The state's records are of every folder: a list now would leave them with no file on disk.
+  if (o.only !== null && (await o.ps.state.allFiles()).length > 0) {
+    throw new CliError('this state has synced every folder before: use --name for a new state to sync only some folders', EXIT_NEEDS_SETUP);
   }
-  await syncMarker(dir, only);
-  return { dir, only };
+  await o.ps.state.setSetting(VAULT_DIR_SETTING, dir);
+  await o.ps.state.setSetting(ONLY_SETTING, o.only);
+  await o.ps.save();
+  o.log.info(`syncing ${folder} from now on${onlySummary(o.only)}`);
+  return o.only;
+}
+
+/** A later sync: the folder and the --only list must be the recorded ones. Returns the recorded list. */
+async function checkBoundFolder(o: SyncOptions, bound: string, dir: string, folder: string, hidePaths: boolean): Promise<string[] | null> {
+  if (bound !== dir) throw new CliError(hidePaths ? 'this state syncs another folder; use --name for another vault folder' : `this state syncs ${bound}, not ${dir}; use --name for another vault folder`, EXIT_NEEDS_SETUP);
+  await checkNotEmptied(o.ps, dir, folder);
+  const only = await o.ps.state.getSetting<string[] | null>(ONLY_SETTING, null);
+  if (o.only !== null && (only === null || !sameFolders(o.only, only))) {
+    throw new CliError('this state was set up with another --only list; see obsync-cli status', EXIT_NEEDS_SETUP);
+  }
+  return only;
 }
 
 /**
@@ -149,7 +167,7 @@ async function obsidianHeartbeat(vaultDir: string, configDir: string, now = Date
   return null;
 }
 
-const pausedReason = (hb: Heartbeat) => `Obsidian is syncing this folder${hb.device ? ` (device "${hb.device}")` : ''}`;
+const pausedReason = (hb: Heartbeat) => 'Obsidian is syncing this folder' + (hb.device ? ' (device "' + hb.device + '")' : '');
 
 export async function runSync(o: SyncOptions): Promise<number> {
   await checkSetup(o.ps);
@@ -211,15 +229,23 @@ class Daemon {
   }
 
   async run(): Promise<number> {
-    const { log } = this.o;
     const halted = new Promise<void>((resolve) => (this.onHalt = resolve));
     this.engine.on((e) => this.onEvent(e));
     const hb = await obsidianHeartbeat(this.status.vaultDir, this.o.configDir);
     if (this.o.once && hb) {
       // Not a request made: Obsidian's plugin is the device syncing this folder now.
-      log.info(`${pausedReason(hb)}: nothing to do`);
+      this.o.log.info(`${pausedReason(hb)}: nothing to do`);
       return EXIT_OK;
     }
+    await this.begin(hb);
+    if (this.o.once) await this.runCycles();
+    else await this.runUntilStopped(halted);
+    return this.finish();
+  }
+
+  /** Starts the engine, or waits paused while Obsidian's plugin (hb) syncs the folder. */
+  private async begin(hb: Heartbeat | null): Promise<void> {
+    const { log } = this.o;
     if (hb) {
       this.status.paused = { reason: pausedReason(hb), since: Date.now() };
       log.info(`${this.status.paused.reason}: waiting until it stops`);
@@ -227,24 +253,35 @@ class Daemon {
     } else {
       await this.engine.start();
     }
-    log.info(`sync started (${this.o.once ? 'once' : 'daemon'})${this.hidePaths ? '' : ` for ${this.status.vaultDir}`}`);
-    if (this.o.once) {
-      for (let i = 0; i < ONCE_MAX_CYCLES && this.halted === null; i++) {
-        await this.engine.runCycle();
-        if (this.engine.status !== 'syncing') break;
-      }
-    } else {
-      const interval = setInterval(() => void this.save(), SAVE_INTERVAL_MS);
-      const beat = setInterval(() => this.checkHeartbeat(), this.o.heartbeatCheckMs ?? HEARTBEAT_CHECK_MS);
-      try {
-        await Promise.race([this.o.stop, halted]);
-      } finally {
-        this.stopping = true;
-        clearInterval(interval);
-        clearInterval(beat);
-        await this.checking;
-      }
+    const where = this.hidePaths ? '' : ' for ' + this.status.vaultDir;
+    log.info(`sync started (${this.o.once ? 'once' : 'daemon'})${where}`);
+  }
+
+  /** --once: cycles until synced, halted or ONCE_MAX_CYCLES. */
+  private async runCycles(): Promise<void> {
+    for (let i = 0; i < ONCE_MAX_CYCLES && this.halted === null; i++) {
+      await this.engine.runCycle();
+      if (this.engine.status !== 'syncing') break;
     }
+  }
+
+  /** The daemon: saves and checks the heartbeat until stopped or halted. */
+  private async runUntilStopped(halted: Promise<void>): Promise<void> {
+    const interval = setInterval(() => void this.save(), SAVE_INTERVAL_MS);
+    const beat = setInterval(() => this.checkHeartbeat(), this.o.heartbeatCheckMs ?? HEARTBEAT_CHECK_MS);
+    try {
+      await Promise.race([this.o.stop, halted]);
+    } finally {
+      this.stopping = true;
+      clearInterval(interval);
+      clearInterval(beat);
+      await this.checking;
+    }
+  }
+
+  /** Stops the engine, saves the state and status, and returns the exit code. */
+  private async finish(): Promise<number> {
+    const { log } = this.o;
     const final: SyncStatus = this.engine.status;
     await this.engine.stop();
     if (this.saveTimer) clearTimeout(this.saveTimer);
@@ -254,7 +291,7 @@ class Daemon {
     if (this.halted !== null) return EXIT_NEEDS_SETUP;
     if (this.failed) return EXIT_ERROR;
     if (this.o.once) {
-      log.info(`sync ${final === 'synced' ? 'done' : `ended ${final}`}`);
+      log.info('sync ' + (final === 'synced' ? 'done' : 'ended ' + final));
       return final === 'synced' ? EXIT_OK : EXIT_ERROR;
     }
     log.info('sync stopped');
@@ -299,31 +336,13 @@ class Daemon {
     const { log } = this.o;
     switch (e.type) {
       case 'status':
-        if (e.status !== this.status.status || e.detail !== this.status.detail) {
-          const line = `status: ${e.status}${e.detail && !this.hidePaths ? ` (${e.detail})` : ''}`;
-          if (e.status === 'error' || e.status === 'offline') log.warn(line);
-          else log.info(line);
-        }
-        this.status.status = e.status;
-        if (e.detail === undefined) delete this.status.detail;
-        else this.status.detail = e.detail;
-        this.status.since = Date.now();
-        if (e.status === 'synced') this.status.lastSynced = this.status.since;
-        void this.writeStatus();
-        this.scheduleSave();
+        this.onStatus(e);
         return;
       case 'notice':
-        log.warn(this.hidePaths ? `${e.code}${e.count !== undefined ? ` (${e.count})` : ''}` : `${e.code}: ${e.message}${e.path ? ` (${e.path})` : ''}`);
-        this.status.notices = [...this.status.notices, { at: Date.now(), code: e.code, message: e.message, ...(e.path ? { path: e.path } : {}) }].slice(-MAX_NOTICES);
-        void this.writeStatus();
-        if (HALTS.has(e.code) && this.halted === null) {
-          this.halted = e.code;
-          log.error(e.code === 'VAULT_LOST' ? 'the vault is gone: choose another with obsync-cli vaults --choose' : 'this device must log in again: obsync-cli logout, then obsync-cli login');
-          this.onHalt();
-        }
+        this.onNotice(e);
         return;
       case 'conflict':
-        log.info(`conflict: both versions kept${this.hidePaths ? '' : `, the other one as ${e.conflictPath}`}`);
+        log.info('conflict: both versions kept' + (this.hidePaths ? '' : ', the other one as ' + e.conflictPath));
         return;
       case 'merged':
         log.info(`merged edits to ${this.hidePaths ? 'a file' : e.path}`);
@@ -332,6 +351,39 @@ class Daemon {
         log.debug(`${e.action === 'delete' ? 'deleted' : 'wrote'} ${this.hidePaths ? 'a file' : e.path}`);
         return;
     }
+  }
+
+  private onStatus(e: Extract<EngineEvent, { type: 'status' }>): void {
+    if (e.status !== this.status.status || e.detail !== this.status.detail) {
+      const line = 'status: ' + e.status + (e.detail && !this.hidePaths ? ' (' + e.detail + ')' : '');
+      if (e.status === 'error' || e.status === 'offline') this.o.log.warn(line);
+      else this.o.log.info(line);
+    }
+    this.status.status = e.status;
+    if (e.detail === undefined) delete this.status.detail;
+    else this.status.detail = e.detail;
+    this.status.since = Date.now();
+    if (e.status === 'synced') this.status.lastSynced = this.status.since;
+    void this.writeStatus();
+    this.scheduleSave();
+  }
+
+  private onNotice(e: Extract<EngineEvent, { type: 'notice' }>): void {
+    const { log } = this.o;
+    log.warn(this.noticeLine(e));
+    this.status.notices = [...this.status.notices, { at: Date.now(), code: e.code, message: e.message, ...(e.path ? { path: e.path } : {}) }].slice(-MAX_NOTICES);
+    void this.writeStatus();
+    if (HALTS.has(e.code) && this.halted === null) {
+      this.halted = e.code;
+      log.error(e.code === 'VAULT_LOST' ? 'the vault is gone: choose another with obsync-cli vaults --choose' : 'this device must log in again: obsync-cli logout, then obsync-cli login');
+      this.onHalt();
+    }
+  }
+
+  /** A notice for the log: its code and count only when paths are hidden. */
+  private noticeLine(e: Extract<EngineEvent, { type: 'notice' }>): string {
+    if (this.hidePaths) return e.code + (e.count !== undefined ? ' (' + String(e.count) + ')' : '');
+    return e.code + ': ' + e.message + (e.path ? ' (' + e.path + ')' : '');
   }
 
   /** What went wrong, for the log: without a path when paths are hidden. */
