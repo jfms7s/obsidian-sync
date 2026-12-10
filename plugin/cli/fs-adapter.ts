@@ -22,7 +22,7 @@ import { randomBytes } from 'node:crypto';
 import { watch as fsWatch, type FSWatcher, type Stats } from 'node:fs';
 import { lstat, mkdir, open, readdir, readFile, realpath, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, sep } from 'node:path';
-import type { AdapterEvent, Expect, FileStat, VaultAdapter } from '../src/index';
+import { holdsExpectation, type AdapterEvent, type Expect, type FileStat, type VaultAdapter } from '../src/index';
 
 /** Temporary files of this adapter: hidden, and ignored by the engine's default `*.tmp` rule. */
 export const TEMP_PATTERN = /^\.obsync-[0-9a-f]{16}\.tmp$/;
@@ -303,9 +303,7 @@ export class FsAdapter implements VaultAdapter {
   // ----- changing things -----
 
   private holds(cur: Resolved | null, expect?: Expect): boolean {
-    if (!expect) return true;
-    if ('absent' in expect) return cur === null;
-    return cur !== null && Math.floor(cur.stat.mtimeMs) === expect.mtime && cur.stat.size === expect.size;
+    return holdsExpectation(cur && { mtime: Math.floor(cur.stat.mtimeMs), size: cur.stat.size }, expect);
   }
 
   /**
