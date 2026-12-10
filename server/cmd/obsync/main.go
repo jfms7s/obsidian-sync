@@ -59,39 +59,52 @@ func main() {
 	}
 }
 
-func run(ctx context.Context, args []string) error {
+// parseArgs splits args into the command, its own arguments and the --config
+// path. Global flags may precede the command or follow it.
+func parseArgs(args []string) (cmd string, rest []string, configPath string, err error) {
 	fs := flag.NewFlagSet("obsync", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	configPath := fs.String("config", os.Getenv("OBSYNC_CONFIG"), "")
-	if err := fs.Parse(args); err != nil {
-		return errors.New(usage)
+	path := fs.String("config", os.Getenv("OBSYNC_CONFIG"), "")
+	if err := fs.Parse(args); err != nil || fs.NArg() == 0 {
+		return "", nil, "", errors.New(usage)
 	}
-	if fs.NArg() == 0 {
-		return errors.New(usage)
-	}
-	cmd := fs.Arg(0)
-	// Global flags may also follow the command, before its own arguments.
+	cmd = fs.Arg(0)
 	if err := fs.Parse(fs.Args()[1:]); err != nil {
-		return errors.New(usage)
+		return "", nil, "", errors.New(usage)
 	}
-	rest := fs.Args()
+	return cmd, fs.Args(), *path, nil
+}
+
+// checkCommand rejects an unknown command, and stray arguments for the
+// commands that take none.
+func checkCommand(cmd string, rest []string) error {
 	switch cmd {
-	case "version":
-		// Needs no configuration, so a broken config cannot hide it.
+	case "version", "serve", "migrate", "health":
 		if len(rest) > 0 {
 			return fmt.Errorf("%s: unexpected argument %q\n%s", cmd, rest[0], usage)
 		}
-		_, err := fmt.Fprintln(stdout, "obsync", version)
-		return err
-	case "serve", "migrate", "health":
-		if len(rest) > 0 {
-			return fmt.Errorf("%s: unexpected argument %q\n%s", cmd, rest[0], usage)
-		}
+		return nil
 	case "admin":
+		return nil
 	default:
 		return errors.New(usage)
 	}
-	cfg, err := config.Load(*configPath, os.Getenv)
+}
+
+func run(ctx context.Context, args []string) error {
+	cmd, rest, configPath, err := parseArgs(args)
+	if err != nil {
+		return err
+	}
+	if err := checkCommand(cmd, rest); err != nil {
+		return err
+	}
+	if cmd == "version" {
+		// Needs no configuration, so a broken config cannot hide it.
+		_, err := fmt.Fprintln(stdout, "obsync", version)
+		return err
+	}
+	cfg, err := config.Load(configPath, os.Getenv)
 	if err != nil {
 		return fmt.Errorf("config: %w", err)
 	}
