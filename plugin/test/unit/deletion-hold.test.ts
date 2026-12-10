@@ -53,6 +53,20 @@ describe('holdLargeDeletions', () => {
     expect(await d.state.getDeletionHold()).toBeUndefined();
   });
 
+  it('holds from the 51st file and from just over a fifth of the synced files', async () => {
+    const files = await device('dh-edge-files', 100);
+    expect(await files.run(range(0, 51))).toEqual([]);
+    expect((await files.state.getDeletionHold())?.held).toHaveLength(51);
+    // 60 of 300 is exactly a fifth: not more than the share, so not held.
+    const fifth = await device('dh-edge-fifth', 300);
+    expect(await fifth.run(range(0, 60))).toEqual(range(0, 60));
+    expect(await fifth.state.getDeletionHold()).toBeUndefined();
+    // 60 of 299 is just over a fifth: held.
+    const over = await device('dh-edge-over', 299);
+    expect(await over.run(range(0, 60))).toEqual([]);
+    expect((await over.state.getDeletionHold())?.held).toHaveLength(60);
+  });
+
   it('lets further deletions wait with a hold that is already waiting', async () => {
     const d = await device('dh-waiting', 100);
     await d.state.setDeletionHold({ held: [name(90)], approved: [] });
