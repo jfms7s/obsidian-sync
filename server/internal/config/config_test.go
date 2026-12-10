@@ -24,6 +24,42 @@ func writeFile(t *testing.T, content string) string {
 	return path
 }
 
+// loadOK loads path (may be empty) with env m and fails the test on error.
+func loadOK(t *testing.T, path string, m map[string]string) config.Config {
+	t.Helper()
+	cfg, err := config.Load(path, env(m))
+	if err != nil {
+		t.Fatalf("Load(%q, %v): %v", path, m, err)
+	}
+	return cfg
+}
+
+// wantLoadErr fails unless Load with env m errors and the message holds every
+// string in subs.
+func wantLoadErr(t *testing.T, label string, m map[string]string, subs ...string) {
+	t.Helper()
+	_, err := config.Load("", env(m))
+	if err == nil {
+		t.Errorf("%s: err = nil, want an error mentioning %q", label, subs)
+		return
+	}
+	for _, sub := range subs {
+		if !strings.Contains(err.Error(), sub) {
+			t.Errorf("%s: err = %v, want it to mention %q", label, err, sub)
+		}
+	}
+}
+
+// wantLogContains fails unless logging cfg produces a line holding want.
+func wantLogContains(t *testing.T, cfg config.Config, want string) {
+	t.Helper()
+	var buf bytes.Buffer
+	slog.New(slog.NewTextHandler(&buf, nil)).Info("config", "cfg", cfg)
+	if !strings.Contains(buf.String(), want) {
+		t.Errorf("startup log %q lacks %q", buf.String(), want)
+	}
+}
+
 func TestLoadDefaults(t *testing.T) {
 	cfg, err := config.Load("", env(nil))
 	if err != nil {
@@ -115,31 +151,22 @@ func TestValidateRejectsBadDatabaseScheme(t *testing.T) {
 }
 
 func TestDatabaseSynchronous(t *testing.T) {
-	cfg, err := config.Load("", env(nil))
-	if err != nil || cfg.DatabaseSynchronous != "full" {
-		t.Fatalf("default = %q, err %v; want full", cfg.DatabaseSynchronous, err)
+	if got := loadOK(t, "", nil).DatabaseSynchronous; got != "full" {
+		t.Fatalf("default = %q; want full", got)
 	}
-	cfg, err = config.Load("", env(map[string]string{"OBSYNC_DATABASE_SYNCHRONOUS": "normal"}))
-	if err != nil || cfg.DatabaseSynchronous != "normal" {
-		t.Fatalf("env = %q, err %v; want normal", cfg.DatabaseSynchronous, err)
+	if got := loadOK(t, "", map[string]string{"OBSYNC_DATABASE_SYNCHRONOUS": "normal"}).DatabaseSynchronous; got != "normal" {
+		t.Fatalf("env = %q; want normal", got)
 	}
-	cfg, err = config.Load(writeFile(t, "database_synchronous: normal\n"), env(nil))
-	if err != nil || cfg.DatabaseSynchronous != "normal" {
-		t.Fatalf("yaml = %q, err %v; want normal", cfg.DatabaseSynchronous, err)
+	if got := loadOK(t, writeFile(t, "database_synchronous: normal\n"), nil).DatabaseSynchronous; got != "normal" {
+		t.Fatalf("yaml = %q; want normal", got)
 	}
 	for _, bad := range []string{"off", "FULL", "extra"} {
-		_, err := config.Load("", env(map[string]string{"OBSYNC_DATABASE_SYNCHRONOUS": bad}))
-		if err == nil || !strings.Contains(err.Error(), "database_synchronous") {
-			t.Errorf("%q: err = %v, want a database_synchronous error", bad, err)
-		}
+		wantLoadErr(t, bad, map[string]string{"OBSYNC_DATABASE_SYNCHRONOUS": bad}, "database_synchronous")
 	}
 	// The setting only applies to a local file; on a remote database it
 	// would silently do nothing.
-	_, err = config.Load("", env(map[string]string{
-		"OBSYNC_DATABASE_SYNCHRONOUS": "normal", "OBSYNC_DATABASE_URL": "libsql://db.example"}))
-	if err == nil || !strings.Contains(err.Error(), "database_synchronous") {
-		t.Errorf("normal with a remote database: err = %v", err)
-	}
+	wantLoadErr(t, "normal with a remote database", map[string]string{
+		"OBSYNC_DATABASE_SYNCHRONOUS": "normal", "OBSYNC_DATABASE_URL": "libsql://db.example"}, "database_synchronous")
 }
 
 // The auth token is a full read/write credential for the metadata database:
@@ -382,17 +409,15 @@ func TestLogValueIncludesRateLimit(t *testing.T) {
 }
 
 func TestMetricsListen(t *testing.T) {
-	cfg, err := config.Load("", env(nil))
-	if err != nil || cfg.MetricsListen != "" {
-		t.Fatalf("default metrics_listen = %q (err %v), want empty: off", cfg.MetricsListen, err)
+	if got := loadOK(t, "", nil).MetricsListen; got != "" {
+		t.Fatalf("default metrics_listen = %q, want empty: off", got)
 	}
-	cfg, err = config.Load("", env(map[string]string{"OBSYNC_METRICS_LISTEN": ":9090"}))
-	if err != nil || cfg.MetricsListen != ":9090" {
-		t.Fatalf("metrics_listen = %q, err %v", cfg.MetricsListen, err)
+	if got := loadOK(t, "", map[string]string{"OBSYNC_METRICS_LISTEN": ":9090"}).MetricsListen; got != ":9090" {
+		t.Fatalf("metrics_listen = %q", got)
 	}
-	cfg, err = config.Load(writeFile(t, "metrics_listen: 127.0.0.1:9100\n"), env(nil))
-	if err != nil || cfg.MetricsListen != "127.0.0.1:9100" {
-		t.Fatalf("yaml metrics_listen = %q, err %v", cfg.MetricsListen, err)
+	cfg := loadOK(t, writeFile(t, "metrics_listen: 127.0.0.1:9100\n"), nil)
+	if cfg.MetricsListen != "127.0.0.1:9100" {
+		t.Fatalf("yaml metrics_listen = %q", cfg.MetricsListen)
 	}
 	for name, v := range map[string]string{
 		"no port":      "localhost",
@@ -401,42 +426,26 @@ func TestMetricsListen(t *testing.T) {
 		"same as main": ":8080",
 		"path":         "http://0.0.0.0:9090/metrics",
 	} {
-		if _, err := config.Load("", env(map[string]string{"OBSYNC_METRICS_LISTEN": v})); err == nil || !strings.Contains(err.Error(), "metrics_listen") {
-			t.Errorf("%s (%q): err = %v", name, v, err)
-		}
+		wantLoadErr(t, name+" ("+v+")", map[string]string{"OBSYNC_METRICS_LISTEN": v}, "metrics_listen")
 	}
-	var buf bytes.Buffer
 	cfg.MetricsListen = ":9090"
-	slog.New(slog.NewTextHandler(&buf, nil)).Info("config", "cfg", cfg)
-	if !strings.Contains(buf.String(), "metrics_listen=:9090") {
-		t.Errorf("startup log %q lacks metrics_listen", buf.String())
-	}
+	wantLogContains(t, cfg, "metrics_listen=:9090")
 }
 
 func TestProfiling(t *testing.T) {
-	cfg, err := config.Load("", env(nil))
-	if err != nil || cfg.Profiling {
-		t.Fatalf("default profiling = %v (err %v), want false", cfg.Profiling, err)
+	if loadOK(t, "", nil).Profiling {
+		t.Fatal("default profiling = true, want false")
 	}
-	cfg, err = config.Load("", env(map[string]string{"OBSYNC_PROFILING": "true", "OBSYNC_METRICS_LISTEN": ":9090"}))
-	if err != nil || !cfg.Profiling {
-		t.Fatalf("profiling = %v, err %v", cfg.Profiling, err)
+	cfg := loadOK(t, "", map[string]string{"OBSYNC_PROFILING": "true", "OBSYNC_METRICS_LISTEN": ":9090"})
+	if !cfg.Profiling {
+		t.Fatal("profiling = false from env")
 	}
-	cfg, err = config.Load(writeFile(t, "metrics_listen: :9090\nprofiling: true\n"), env(nil))
-	if err != nil || !cfg.Profiling {
-		t.Fatalf("yaml profiling = %v, err %v", cfg.Profiling, err)
+	cfg = loadOK(t, writeFile(t, "metrics_listen: :9090\nprofiling: true\n"), nil)
+	if !cfg.Profiling {
+		t.Fatal("yaml profiling = false")
 	}
-	_, err = config.Load("", env(map[string]string{"OBSYNC_PROFILING": "true"}))
-	if err == nil || !strings.Contains(err.Error(), "profiling") || !strings.Contains(err.Error(), "metrics_listen") {
-		t.Errorf("profiling without metrics_listen: err = %v", err)
-	}
-	_, err = config.Load("", env(map[string]string{"OBSYNC_PROFILING": "nope", "OBSYNC_METRICS_LISTEN": ":9090"}))
-	if err == nil || !strings.Contains(err.Error(), "OBSYNC_PROFILING") || !strings.Contains(err.Error(), "is not a boolean") {
-		t.Errorf("OBSYNC_PROFILING=nope: err = %v", err)
-	}
-	var buf bytes.Buffer
-	slog.New(slog.NewTextHandler(&buf, nil)).Info("config", "cfg", cfg)
-	if !strings.Contains(buf.String(), "profiling=true") {
-		t.Errorf("startup log %q lacks profiling", buf.String())
-	}
+	wantLoadErr(t, "profiling without metrics_listen", map[string]string{"OBSYNC_PROFILING": "true"}, "profiling", "metrics_listen")
+	wantLoadErr(t, "OBSYNC_PROFILING=nope", map[string]string{"OBSYNC_PROFILING": "nope", "OBSYNC_METRICS_LISTEN": ":9090"},
+		"OBSYNC_PROFILING", "is not a boolean")
+	wantLogContains(t, cfg, "profiling=true")
 }
