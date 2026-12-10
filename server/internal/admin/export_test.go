@@ -133,42 +133,80 @@ func TestExportRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	e.assertEveryChunkServed(t, exp, expBlobs)
+	e.assertBlobsAreLinks(t, exp, out)
+	e.assertRoundTripManifest(t, out)
+	if !strings.Contains(stdout.String(), "exported 2 users, 3 vaults") {
+		t.Fatalf("output = %q", stdout)
+	}
+	// The lease is free again, in the live store and in the export (a
+	// restored server must not wait for it to expire).
+	for name, s := range map[string]*store.Store{"live": e.st, "export": exp} {
+		if ok, _ := s.AcquireLease(ctx, jobs.LeaseName, "other", time.Minute); !ok {
+			t.Fatalf("%s store: the maintenance lease is still held", name)
+		}
+	}
+}
+
+// assertEveryChunkServed checks that exp and expBlobs serve every chunk of
+// every version of every user byte for byte.
+func (e *exportEnv) assertEveryChunkServed(t *testing.T, exp *store.Store, expBlobs blob.Store) {
+	t.Helper()
 	users, _ := exp.ListUsers(ctx)
 	checked := 0
 	for _, u := range users {
-		vaults, _ := exp.ListVaults(ctx, u.ID)
-		for _, v := range vaults {
-			versions, err := exp.Changes(ctx, v.ID, 0, 1000)
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, ver := range versions {
-				hist, _ := exp.History(ctx, v.ID, ver.FileID)
-				for _, h := range hist {
-					for _, c := range h.ChunkIDs {
-						key, _, err := exp.ChunkBlob(ctx, v.ID, c)
-						if err != nil {
-							t.Fatalf("chunk row missing from export: %v", err)
-						}
-						rc, err := expBlobs.Get(ctx, key)
-						if err != nil {
-							t.Fatalf("blob %s missing from export: %v", key, err)
-						}
-						got, _ := io.ReadAll(rc)
-						rc.Close()
-						if !bytes.Equal(got, e.content[key]) {
-							t.Fatalf("blob %s = %q, want %q", key, got, e.content[key])
-						}
-						checked++
-					}
-				}
-			}
-		}
+		checked += e.assertUserChunksServed(t, exp, expBlobs, u.ID)
 	}
 	if len(users) != 2 || checked < 12 {
 		t.Fatalf("checked %d chunk reads over %d users; the seed has more", checked, len(users))
 	}
-	// Uncommitted chunks come along too, and every blob is a hard link.
+}
+
+// assertUserChunksServed checks the chunks of one user's vaults and returns
+// how many it read.
+func (e *exportEnv) assertUserChunksServed(t *testing.T, exp *store.Store, expBlobs blob.Store, userID string) int {
+	t.Helper()
+	checked := 0
+	vaults, _ := exp.ListVaults(ctx, userID)
+	for _, v := range vaults {
+		versions, err := exp.Changes(ctx, v.ID, 0, 1000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, ver := range versions {
+			hist, _ := exp.History(ctx, v.ID, ver.FileID)
+			for _, h := range hist {
+				for _, c := range h.ChunkIDs {
+					e.assertChunkServed(t, exp, expBlobs, v.ID, c)
+					checked++
+				}
+			}
+		}
+	}
+	return checked
+}
+
+func (e *exportEnv) assertChunkServed(t *testing.T, exp *store.Store, expBlobs blob.Store, vaultID string, chunkID []byte) {
+	t.Helper()
+	key, _, err := exp.ChunkBlob(ctx, vaultID, chunkID)
+	if err != nil {
+		t.Fatalf("chunk row missing from export: %v", err)
+	}
+	rc, err := expBlobs.Get(ctx, key)
+	if err != nil {
+		t.Fatalf("blob %s missing from export: %v", key, err)
+	}
+	got, _ := io.ReadAll(rc)
+	rc.Close()
+	if !bytes.Equal(got, e.content[key]) {
+		t.Fatalf("blob %s = %q, want %q", key, got, e.content[key])
+	}
+}
+
+// assertBlobsAreLinks checks that uncommitted chunks come along too, and
+// that every blob is a hard link to the live file.
+func (e *exportEnv) assertBlobsAreLinks(t *testing.T, exp *store.Store, out string) {
+	t.Helper()
 	refs, _ := exp.ChunkRefs(ctx)
 	if len(refs) != len(e.content) {
 		t.Fatalf("export has %d chunks, live store %d", len(refs), len(e.content))
@@ -180,7 +218,10 @@ func TestExportRoundTrip(t *testing.T) {
 			t.Fatalf("blob %s is not a link to the live file (err %v)", r.BlobKey, err)
 		}
 	}
+}
 
+func (e *exportEnv) assertRoundTripManifest(t *testing.T, out string) {
+	t.Helper()
 	m := readManifest(t, out)
 	if m["server_version"] != "1.2.3-test" || m["users"] != float64(2) || m["vaults"] != float64(3) ||
 		m["chunks"] != float64(len(e.content)) || m["linked"] != float64(len(e.content)) || m["copied"] != float64(0) {
@@ -191,16 +232,6 @@ func TestExportRoundTrip(t *testing.T) {
 	}
 	if _, err := time.Parse(time.RFC3339, m["created_at"].(string)); err != nil {
 		t.Fatalf("created_at: %v", err)
-	}
-	if !strings.Contains(stdout.String(), "exported 2 users, 3 vaults") {
-		t.Fatalf("output = %q", stdout)
-	}
-	// The lease is free again, in the live store and in the export (a
-	// restored server must not wait for it to expire).
-	for name, s := range map[string]*store.Store{"live": e.st, "export": exp} {
-		if ok, _ := s.AcquireLease(ctx, jobs.LeaseName, "other", time.Minute); !ok {
-			t.Fatalf("%s store: the maintenance lease is still held", name)
-		}
 	}
 }
 
@@ -427,25 +458,35 @@ func TestExportPrune(t *testing.T) {
 	if err := admin.Run(ctx, []string{"export", "--prune", root, "--keep", "1"}, d); err != nil {
 		t.Fatal(err)
 	}
-	entries, _ := os.ReadDir(root)
-	var left []string
-	for _, en := range entries {
-		left = append(left, en.Name())
-	}
-	if strings.Join(left, ",") != "b,notes" {
+	if left := dirNames(root); strings.Join(left, ",") != "b,notes" {
 		t.Fatalf("left = %v, want the newest export (b) and the unrelated folder", left)
 	}
 	if !strings.Contains(out.String(), "removed 2 exports") {
 		t.Fatalf("output = %q", out)
 	}
-	// The live blobs are untouched by removing their links.
+	e.assertLiveBlobsIntact(t) // removing their links leaves the live blobs
+	d2, _ := e.deps()
+	if err := admin.Run(ctx, []string{"export", "--prune", root, "--keep", "0"}, d2); err == nil {
+		t.Fatal("--keep 0 accepted")
+	}
+}
+
+// dirNames lists the entry names of dir.
+func dirNames(dir string) []string {
+	entries, _ := os.ReadDir(dir)
+	var names []string
+	for _, en := range entries {
+		names = append(names, en.Name())
+	}
+	return names
+}
+
+// assertLiveBlobsIntact checks every live blob is still on disk.
+func (e *exportEnv) assertLiveBlobsIntact(t *testing.T) {
+	t.Helper()
 	for key := range e.content {
 		if _, err := os.Stat(filepath.Join(e.blobRoot, key)); err != nil {
 			t.Fatalf("live blob %s: %v", key, err)
 		}
-	}
-	d2, _ := e.deps()
-	if err := admin.Run(ctx, []string{"export", "--prune", root, "--keep", "0"}, d2); err == nil {
-		t.Fatal("--keep 0 accepted")
 	}
 }
