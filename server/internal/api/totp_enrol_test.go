@@ -30,6 +30,15 @@ func codeFor(t *testing.T, secretText string, now time.Time) string {
 	return auth.TOTPCode(secret, auth.TOTPStep(now))
 }
 
+// totpFlow carries what the steps of the enrolment flow hand on to each other.
+type totpFlow struct {
+	e     *testEnv
+	token string
+	begin obsyncv1.TotpBeginResponse
+	codes obsyncv1.TotpRecoveryCodesResponse // from confirm
+	fresh obsyncv1.TotpRecoveryCodesResponse // from the replacement
+}
+
 func TestTOTPEnrolmentFlow(t *testing.T) {
 	e := newTestEnv(t)
 	e.createUser("alice", "correct horse")
@@ -37,78 +46,102 @@ func TestTOTPEnrolmentFlow(t *testing.T) {
 	if st := e.totpStatus(token); st.Enabled || st.RecoveryCodesLeft != 0 {
 		t.Fatalf("status = %v", st)
 	}
+	f := &totpFlow{e: e, token: token}
+	f.beginSetUp(t)
+	f.confirm(t)
+	f.loginNeedsACode(t)
+	f.newRecoveryCodes(t)
+	f.disable(t)
+	// The device signed in at the start was never signed out.
+	if status, apiErr := e.do("GET", "/v1/devices", token, nil, nil); status != http.StatusOK {
+		t.Fatalf("original token = %d %v", status, apiErr)
+	}
+}
 
-	// Begin needs the account password.
-	status, apiErr := e.do("POST", "/v1/account/totp/begin", token, &obsyncv1.TotpBeginRequest{}, nil)
+// Begin needs the account password.
+func (f *totpFlow) beginSetUp(t *testing.T) {
+	e := f.e
+	status, apiErr := e.do("POST", "/v1/account/totp/begin", f.token, &obsyncv1.TotpBeginRequest{}, nil)
 	wantErr(t, status, apiErr, http.StatusForbidden, apperr.WrongPassword)
-	status, apiErr = e.do("POST", "/v1/account/totp/begin", token, &obsyncv1.TotpBeginRequest{CurrentPassword: "nope"}, nil)
+	status, apiErr = e.do("POST", "/v1/account/totp/begin", f.token, &obsyncv1.TotpBeginRequest{CurrentPassword: "nope"}, nil)
 	wantErr(t, status, apiErr, http.StatusForbidden, apperr.WrongPassword)
-	var begin obsyncv1.TotpBeginResponse
-	if status, apiErr := e.do("POST", "/v1/account/totp/begin", token, &obsyncv1.TotpBeginRequest{CurrentPassword: "correct horse"}, &begin); status != http.StatusOK {
+	begin := &f.begin
+	if status, apiErr := e.do("POST", "/v1/account/totp/begin", f.token, &obsyncv1.TotpBeginRequest{CurrentPassword: "correct horse"}, begin); status != http.StatusOK {
 		t.Fatalf("begin = %d %v", status, apiErr)
 	}
 	if len(begin.Secret) != 32 || !strings.HasPrefix(begin.OtpauthUri, "otpauth://totp/obsync:alice?") || !strings.Contains(begin.OtpauthUri, "secret="+begin.Secret) {
-		t.Fatalf("begin = %v", &begin)
+		t.Fatalf("begin = %v", begin)
 	}
-	if e.totpStatus(token).Enabled {
+	if e.totpStatus(f.token).Enabled {
 		t.Fatal("TOTP is on before it was confirmed")
 	}
+}
 
-	// A wrong code leaves it off; the right one turns it on and returns the recovery codes.
-	status, apiErr = e.do("POST", "/v1/account/totp/confirm", token, &obsyncv1.TotpConfirmRequest{Code: "000000"}, nil)
+// A wrong code leaves it off; the right one turns it on and returns the
+// recovery codes.
+func (f *totpFlow) confirm(t *testing.T) {
+	e, token := f.e, f.token
+	status, apiErr := e.do("POST", "/v1/account/totp/confirm", token, &obsyncv1.TotpConfirmRequest{Code: "000000"}, nil)
 	wantErr(t, status, apiErr, http.StatusForbidden, apperr.WrongPassword)
 	if e.totpStatus(token).Enabled {
 		t.Fatal("a wrong code turned TOTP on")
 	}
-	var codes obsyncv1.TotpRecoveryCodesResponse
-	if status, apiErr := e.do("POST", "/v1/account/totp/confirm", token, &obsyncv1.TotpConfirmRequest{Code: codeFor(t, begin.Secret, e.clk.Now())}, &codes); status != http.StatusOK {
+	if status, apiErr := e.do("POST", "/v1/account/totp/confirm", token, &obsyncv1.TotpConfirmRequest{Code: codeFor(t, f.begin.Secret, e.clk.Now())}, &f.codes); status != http.StatusOK {
 		t.Fatalf("confirm = %d %v", status, apiErr)
 	}
-	if len(codes.RecoveryCodes) != 10 {
-		t.Fatalf("recovery codes = %v", codes.RecoveryCodes)
+	if len(f.codes.RecoveryCodes) != 10 {
+		t.Fatalf("recovery codes = %v", f.codes.RecoveryCodes)
 	}
 	if st := e.totpStatus(token); !st.Enabled || st.RecoveryCodesLeft != 10 {
 		t.Fatalf("status = %v", st)
 	}
 	// Confirming again, or beginning again, is refused while it is on.
-	status, apiErr = e.do("POST", "/v1/account/totp/confirm", token, &obsyncv1.TotpConfirmRequest{Code: codeFor(t, begin.Secret, e.clk.Now())}, nil)
+	status, apiErr = e.do("POST", "/v1/account/totp/confirm", token, &obsyncv1.TotpConfirmRequest{Code: codeFor(t, f.begin.Secret, e.clk.Now())}, nil)
 	wantErr(t, status, apiErr, http.StatusBadRequest, apperr.Invalid)
 	status, apiErr = e.do("POST", "/v1/account/totp/begin", token, &obsyncv1.TotpBeginRequest{CurrentPassword: "correct horse"}, nil)
 	wantErr(t, status, apiErr, http.StatusBadRequest, apperr.Invalid)
+}
 
-	// Logins now need a code; a recovery code does once.
-	status, apiErr = e.do("POST", "/v1/auth/login", "", &obsyncv1.LoginRequest{Username: "alice", Password: "correct horse"}, nil)
+// Logins now need a code; a recovery code does once.
+func (f *totpFlow) loginNeedsACode(t *testing.T) {
+	e := f.e
+	status, apiErr := e.do("POST", "/v1/auth/login", "", &obsyncv1.LoginRequest{Username: "alice", Password: "correct horse"}, nil)
 	wantErr(t, status, apiErr, http.StatusUnauthorized, apperr.SecondFactorRequired)
-	if status, apiErr := e.do("POST", "/v1/auth/login", "", &obsyncv1.LoginRequest{Username: "alice", Password: "correct horse", TotpCode: codes.RecoveryCodes[0]}, nil); status != http.StatusOK {
+	if status, apiErr := e.do("POST", "/v1/auth/login", "", &obsyncv1.LoginRequest{Username: "alice", Password: "correct horse", TotpCode: f.codes.RecoveryCodes[0]}, nil); status != http.StatusOK {
 		t.Fatalf("login with a recovery code = %d %v", status, apiErr)
 	}
-	if st := e.totpStatus(token); st.RecoveryCodesLeft != 9 {
+	if st := e.totpStatus(f.token); st.RecoveryCodesLeft != 9 {
 		t.Fatalf("recovery codes left = %d", st.RecoveryCodesLeft)
 	}
+}
 
-	// New recovery codes need the password and a code; the old ones stop working.
+// New recovery codes need the password and a code; the old ones stop working.
+func (f *totpFlow) newRecoveryCodes(t *testing.T) {
+	e, token := f.e, f.token
 	e.clk.Advance(30 * time.Second)
-	status, apiErr = e.do("POST", "/v1/account/totp/recovery-codes", token, &obsyncv1.TotpVerifyRequest{CurrentPassword: "correct horse", Code: "000000"}, nil)
+	status, apiErr := e.do("POST", "/v1/account/totp/recovery-codes", token, &obsyncv1.TotpVerifyRequest{CurrentPassword: "correct horse", Code: "000000"}, nil)
 	wantErr(t, status, apiErr, http.StatusForbidden, apperr.WrongPassword)
-	var fresh obsyncv1.TotpRecoveryCodesResponse
 	if status, apiErr := e.do("POST", "/v1/account/totp/recovery-codes", token, &obsyncv1.TotpVerifyRequest{
-		CurrentPassword: "correct horse", Code: codeFor(t, begin.Secret, e.clk.Now()),
-	}, &fresh); status != http.StatusOK || len(fresh.RecoveryCodes) != 10 {
-		t.Fatalf("new recovery codes = %d %v %v", status, apiErr, fresh.RecoveryCodes)
+		CurrentPassword: "correct horse", Code: codeFor(t, f.begin.Secret, e.clk.Now()),
+	}, &f.fresh); status != http.StatusOK || len(f.fresh.RecoveryCodes) != 10 {
+		t.Fatalf("new recovery codes = %d %v %v", status, apiErr, f.fresh.RecoveryCodes)
 	}
-	status, apiErr = e.do("POST", "/v1/auth/login", "", &obsyncv1.LoginRequest{Username: "alice", Password: "correct horse", TotpCode: codes.RecoveryCodes[1]}, nil)
+	status, apiErr = e.do("POST", "/v1/auth/login", "", &obsyncv1.LoginRequest{Username: "alice", Password: "correct horse", TotpCode: f.codes.RecoveryCodes[1]}, nil)
 	wantErr(t, status, apiErr, http.StatusUnauthorized, apperr.Unauthorized)
+}
 
-	// Disable needs the password and a code (or a recovery code).
+// Disable needs the password and a code (or a recovery code).
+func (f *totpFlow) disable(t *testing.T) {
+	e, token := f.e, f.token
 	e.clk.Advance(30 * time.Second)
-	status, apiErr = e.do("POST", "/v1/account/totp/disable", token, &obsyncv1.TotpVerifyRequest{CurrentPassword: "nope", Code: codeFor(t, begin.Secret, e.clk.Now())}, nil)
+	status, apiErr := e.do("POST", "/v1/account/totp/disable", token, &obsyncv1.TotpVerifyRequest{CurrentPassword: "nope", Code: codeFor(t, f.begin.Secret, e.clk.Now())}, nil)
 	wantErr(t, status, apiErr, http.StatusForbidden, apperr.WrongPassword)
 	status, apiErr = e.do("POST", "/v1/account/totp/disable", token, &obsyncv1.TotpVerifyRequest{CurrentPassword: "correct horse"}, nil)
 	wantErr(t, status, apiErr, http.StatusForbidden, apperr.WrongPassword)
 	if !e.totpStatus(token).Enabled {
 		t.Fatal("a refused disable turned TOTP off")
 	}
-	if status, apiErr := e.do("POST", "/v1/account/totp/disable", token, &obsyncv1.TotpVerifyRequest{CurrentPassword: "correct horse", Code: fresh.RecoveryCodes[3]}, nil); status != http.StatusNoContent {
+	if status, apiErr := e.do("POST", "/v1/account/totp/disable", token, &obsyncv1.TotpVerifyRequest{CurrentPassword: "correct horse", Code: f.fresh.RecoveryCodes[3]}, nil); status != http.StatusNoContent {
 		t.Fatalf("disable = %d %v", status, apiErr)
 	}
 	if e.totpStatus(token).Enabled {
@@ -117,10 +150,6 @@ func TestTOTPEnrolmentFlow(t *testing.T) {
 	e.login("alice", "correct horse") // no code needed any more
 	status, apiErr = e.do("POST", "/v1/account/totp/disable", token, &obsyncv1.TotpVerifyRequest{CurrentPassword: "correct horse", Code: "123456"}, nil)
 	wantErr(t, status, apiErr, http.StatusBadRequest, apperr.Invalid)
-	// The device signed in at the start was never signed out.
-	if status, apiErr := e.do("GET", "/v1/devices", token, nil, nil); status != http.StatusOK {
-		t.Fatalf("original token = %d %v", status, apiErr)
-	}
 }
 
 func TestTOTPRoutesNeedADeviceToken(t *testing.T) {

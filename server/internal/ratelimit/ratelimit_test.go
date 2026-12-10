@@ -119,6 +119,12 @@ func TestNeverEvictsRestrictingBucket(t *testing.T) {
 	for _, k := range []string{"x", "y"} {
 		l.Take(k)
 	}
+	assertRestrictingBucketKept(t, l)
+	assertLRUFullBucketEvictedOnceRefilled(t, clk, l)
+}
+
+func assertRestrictingBucketKept(t *testing.T, l *ratelimit.Limiter) {
+	t.Helper()
 	ok, retry := l.Take("new")
 	if ok || retry <= 0 {
 		t.Fatalf("new key: %v %v, want refusal with retry", ok, retry)
@@ -129,7 +135,11 @@ func TestNeverEvictsRestrictingBucket(t *testing.T) {
 	if ok, _ := l.Take("victim"); ok {
 		t.Fatal("victim's bucket was reset")
 	}
-	// Once x and y refill (victim needs longer) the LRU full bucket goes.
+}
+
+// Once x and y refill (victim needs longer) the LRU full bucket goes.
+func assertLRUFullBucketEvictedOnceRefilled(t *testing.T, clk *storetest.Clock, l *ratelimit.Limiter) {
+	t.Helper()
 	clk.Advance(time.Minute)
 	l.Take("victim") // victim back to 0, most recent
 	if ok, _ := l.Take("new"); !ok {
