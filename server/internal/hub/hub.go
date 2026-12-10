@@ -124,9 +124,8 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	c := &conn{hub: h, ws: ws, ctx: ctx, subs: map[string]func(){}}
 	defer c.unsubscribeAll()
-	if err := c.run(); err != nil {
-		h.log.Debug("websocket closed", "err", err)
-	}
+	// run only returns once the socket has failed or closed, always with an error.
+	h.log.Debug("websocket closed", "err", c.run())
 }
 
 type conn struct {
@@ -145,21 +144,23 @@ type conn struct {
 }
 
 func (c *conn) run() error {
-	if err := c.authenticate(); err != nil {
+	err := c.authenticate()
+	for err == nil {
+		err = c.serveFrame()
+	}
+	return err
+}
+
+// serveFrame reads, revalidates and handles one frame.
+func (c *conn) serveFrame() error {
+	var f obsyncv1.ClientFrame
+	if err := c.readIdle(&f); err != nil {
 		return err
 	}
-	for {
-		var f obsyncv1.ClientFrame
-		if err := c.readIdle(&f); err != nil {
-			return err
-		}
-		if err := c.recheckToken(); err != nil {
-			return err
-		}
-		if err := c.handle(&f); err != nil {
-			return err
-		}
+	if err := c.recheckToken(); err != nil {
+		return err
 	}
+	return c.handle(&f)
 }
 
 // recheckToken revalidates the token, at most once per TokenRecheckInterval.
