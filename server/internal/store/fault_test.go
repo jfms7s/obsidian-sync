@@ -63,6 +63,7 @@ func expectTOTP(t *testing.T, f fixture, secret, pending string, left int) {
 }
 
 func enableTOTP(t *testing.T, f fixture) {
+	t.Helper()
 	noErr(t, f.st.EnableTOTP(ctx, f.vault.OwnerID, []byte("secret"), 5, [][]byte{[]byte("h1")}))
 }
 
@@ -216,6 +217,7 @@ func TestSyncWritesRollBackOnFailure(t *testing.T) {
 // supersede commits two versions of file 1 and lets 31 days pass, so history
 // pruning at 30 days deletes the first.
 func supersede(t *testing.T, f fixture) {
+	t.Helper()
 	v1 := storetest.MustCommit(t, f.st, storetest.NewVersion(f.vault.ID, storetest.FileID(1), nil, storetest.ChunkID(1)))
 	storetest.MustCommit(t, f.st, storetest.NewVersion(f.vault.ID, storetest.FileID(1), v1.VersionID, storetest.ChunkID(2)))
 	f.clk.Advance(31 * day)
@@ -235,6 +237,7 @@ func expectHistoryKept(t *testing.T, f fixture) {
 // trashFile commits file 1, deletes it and lets 31 days pass, so a trash
 // purge at 30 days empties it.
 func trashFile(t *testing.T, f fixture) {
+	t.Helper()
 	v1 := storetest.MustCommit(t, f.st, storetest.NewVersion(f.vault.ID, storetest.FileID(1), nil, storetest.ChunkID(1)))
 	deleteFile(t, f, storetest.FileID(1), v1.VersionID)
 	f.clk.Advance(31 * day)
