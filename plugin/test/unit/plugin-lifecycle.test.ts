@@ -7,6 +7,8 @@ import { NetworkError } from '../../src/api/errors';
 import ObsyncPlugin from '../../src/main';
 import { ConfirmModal } from '../../src/shell/history-modal';
 import { ShellController } from '../../src/shell/controller';
+import { HEARTBEAT_FILE, type HeartbeatSink } from '../../src/shell/heartbeat';
+import type { HistoryController } from '../../src/shell/history-controller';
 import { ObsyncSettingTab } from '../../src/shell/settings-tab';
 import { LocalState } from '../../src/state/store';
 import type { EngineEvent } from '../../src/sync/events';
@@ -30,6 +32,25 @@ function newPlugin(app: fakeObsidian.App): ObsyncPlugin & fakeObsidian.Plugin {
 }
 
 const controllerOf = (plugin: ObsyncPlugin): ShellController => (plugin as unknown as { shell: ShellController }).shell;
+
+/** A running sync's history with nothing in it, enough for the history and trash views to open. */
+const idleHistory = (): HistoryController => ({ versions: async () => [], trash: async () => [] }) as unknown as HistoryController;
+
+/** Obsidian's file menu, as far as the plugin adds to it. */
+class FakeMenu {
+  readonly items: Array<{ title: string; icon: string; click: (() => unknown) | null }> = [];
+  addItem(cb: (item: { setTitle(t: string): unknown; setIcon(i: string): unknown; onClick(f: () => unknown): unknown }) => unknown): this {
+    const entry = { title: '', icon: '', click: null as (() => unknown) | null };
+    const item = {
+      setTitle: (t: string) => ((entry.title = t), item),
+      setIcon: (i: string) => ((entry.icon = i), item),
+      onClick: (f: () => unknown) => ((entry.click = f), item),
+    };
+    cb(item);
+    this.items.push(entry);
+    return this;
+  }
+}
 
 describe('the plugin entry point', () => {
   it('stops saying "not set up" once an engine reports its status after the setup', async () => {
@@ -115,6 +136,82 @@ describe('the plugin entry point', () => {
     await tick();
 
     expect(fakeObsidian.Notice.shown).toEqual([{ message: 'Obsync: Cannot reach the server. Check the address and your connection.', timeout: 10000 }]);
+    plugin.onunload();
+    await tick();
+  });
+
+  it('keeps the heartbeat obsync-cli looks for in its own plugin folder, and removes it only if it is there', async () => {
+    const app = new fakeObsidian.App(new fakeObsidian.Vault());
+    const plugin = newPlugin(app);
+    await plugin.onload();
+    await tick();
+    const heartbeat = (controllerOf(plugin) as unknown as { o: { heartbeat: HeartbeatSink } }).o.heartbeat;
+    const beat = `.obsidian/plugins/obsync/${HEARTBEAT_FILE}`;
+
+    await heartbeat.write('1700000000000');
+    expect(await app.vault.adapter.read(beat)).toBe('1700000000000');
+    await heartbeat.remove();
+    expect(await app.vault.adapter.exists(beat)).toBe(false);
+    await expect(heartbeat.remove()).resolves.toBeUndefined();
+    plugin.onunload();
+    await tick();
+  });
+
+  it('offers the history and trash commands only while sync runs, and opens them for the active file', async () => {
+    const app = new fakeObsidian.App(new fakeObsidian.Vault());
+    const plugin = newPlugin(app);
+    await plugin.onload();
+    await tick();
+    const command = (id: string) => plugin.commands.find((c) => c.id === id)!.checkCallback!;
+    const history = vi.spyOn(controllerOf(plugin), 'history').mockReturnValue(null);
+    app.activeFile = new fakeObsidian.TFile(app.vault, 'notes/a.md');
+    expect(command('file-history')(true)).toBe(false);
+    expect(command('restore-deleted')(true)).toBe(false);
+
+    history.mockReturnValue(idleHistory());
+    app.activeFile = null;
+    expect(command('file-history')(true)).toBe(false);
+    app.activeFile = new fakeObsidian.TFile(app.vault, 'notes/a.md');
+    fakeObsidian.Modal.opened.length = 0;
+    expect(command('file-history')(true)).toBe(true);
+    expect(command('restore-deleted')(true)).toBe(true);
+    expect(fakeObsidian.Modal.opened).toEqual([]); // checking opens nothing
+
+    expect(command('file-history')(false)).toBe(true);
+    expect(command('restore-deleted')(false)).toBe(true);
+    expect(fakeObsidian.Modal.opened.map((m) => m.title)).toEqual(['History of notes/a.md', 'Deleted files']);
+    plugin.onunload();
+    await tick();
+  });
+
+  it('adds "show history" to a file\'s menu, not a folder\'s, and only while sync runs', async () => {
+    const app = new fakeObsidian.App(new fakeObsidian.Vault());
+    let fileMenu: ((menu: FakeMenu, file: fakeObsidian.TAbstractFile) => void) | null = null;
+    app.workspace.on = (name, cb) => {
+      if (name === 'file-menu') fileMenu = cb as unknown as typeof fileMenu;
+      return { name, fn: cb };
+    };
+    const plugin = newPlugin(app);
+    await plugin.onload();
+    await tick();
+    const history = vi.spyOn(controllerOf(plugin), 'history').mockReturnValue(idleHistory());
+    const file = new fakeObsidian.TFile(app.vault, 'notes/a.md');
+
+    const folderMenu = new FakeMenu();
+    fileMenu!(folderMenu, new fakeObsidian.TFolder(app.vault, 'notes'));
+    expect(folderMenu.items).toEqual([]);
+    history.mockReturnValue(null);
+    const stoppedMenu = new FakeMenu();
+    fileMenu!(stoppedMenu, file);
+    expect(stoppedMenu.items).toEqual([]);
+
+    history.mockReturnValue(idleHistory());
+    const menu = new FakeMenu();
+    fileMenu!(menu, file);
+    expect(menu.items.map((i) => [i.title, i.icon])).toEqual([['Obsync: show history', 'history']]);
+    fakeObsidian.Modal.opened.length = 0;
+    menu.items[0]!.click!();
+    expect(fakeObsidian.Modal.opened.map((m) => m.title)).toEqual(['History of notes/a.md']);
     plugin.onunload();
     await tick();
   });
