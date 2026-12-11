@@ -115,3 +115,12 @@ func TestClaimJobRun(t *testing.T) {
 		t.Fatalf("other job: claimed %v, err %v", ok, err)
 	}
 }
+
+// Recording no keys is a no-op, not an error.
+func TestRecordNoOrphanCandidates(t *testing.T) {
+	st, _ := storetest.New(t)
+	noErr(t, st.RecordOrphanCandidates(ctx, nil, "a", time.Now()))
+	if n, err := st.CountOrphanCandidates(ctx); n != 0 || err != nil {
+		t.Fatalf("candidates = %d, err %v; want 0", n, err)
+	}
+}
