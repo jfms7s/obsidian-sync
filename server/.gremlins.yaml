@@ -24,8 +24,6 @@ unleash:
     - ^internal/metrics/
     # protoc-gen-go output (buf generate).
     - ^internal/gen/
-    # Contract suites and fixtures that other packages' tests call; test code in
-    # all but file name.
-    - ^internal/blob/blobtest/
-    - ^internal/bus/bustest/
+    # Store fixtures that other packages' tests call; test code in all but file
+    # name.
     - ^internal/store/storetest/

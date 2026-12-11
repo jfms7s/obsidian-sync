@@ -1,5 +1,4 @@
-// Package bustest is the behaviour every bus.Bus implementation must have.
-package bustest
+package bus_test
 
 import (
 	"context"
@@ -11,7 +10,9 @@ import (
 
 const wait = 2 * time.Second
 
-func Run(t *testing.T, newBus func(t *testing.T) bus.Bus) {
+// runContract is the behaviour every bus.Bus implementation must have. A new
+// implementation gets the same suite by calling it from its own test.
+func runContract(t *testing.T, newBus func(t *testing.T) bus.Bus) {
 	ctx := context.Background()
 
 	t.Run("delivers to every subscriber of the vault", func(t *testing.T) {

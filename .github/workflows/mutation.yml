@@ -21,8 +21,6 @@ on:
       - '!server/internal/config/**'
       - '!server/internal/metrics/**'
       - '!server/internal/gen/**'
-      - '!server/internal/blob/blobtest/**'
-      - '!server/internal/bus/bustest/**'
       - '!server/internal/store/storetest/**'
       - 'server/.gremlins.yaml'
       - '.github/workflows/mutation.yml'
@@ -125,7 +123,6 @@ jobs:
             ':(glob,exclude)internal/admin/**' ':(glob,exclude)internal/app/**' \
             ':(glob,exclude)internal/config/**' ':(glob,exclude)internal/metrics/**' \
             ':(glob,exclude)internal/gen/**' \
-            ':(glob,exclude)internal/blob/blobtest/**' ':(glob,exclude)internal/bus/bustest/**' \
             ':(glob,exclude)internal/store/storetest/**' \
             | paste -sd, -)
           echo "files=$files" >> "$GITHUB_OUTPUT"
