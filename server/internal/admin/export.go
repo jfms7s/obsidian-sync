@@ -203,7 +203,7 @@ func holdExportLease(ctx context.Context, d Deps, holder string, wait time.Durat
 	renewDone := make(chan struct{})
 	go func() {
 		defer close(renewDone)
-		renewExportLease(ctx, d.Store, holder, cancel)
+		renewExportLease(ctx, d.Store, holder, leaseRenew(d), cancel)
 	}()
 	release := func() {
 		cancel(nil)
@@ -366,8 +366,8 @@ func acquireExportLease(ctx context.Context, st Store, holder string, wait time.
 // renewExportLease keeps the lease until ctx ends. Losing it (a renewal
 // refused or failing) cancels the export: maintenance could then delete
 // chunks the snapshot lists.
-func renewExportLease(ctx context.Context, st Store, holder string, cancel context.CancelCauseFunc) {
-	t := time.NewTicker(exportLeaseRenew)
+func renewExportLease(ctx context.Context, st Store, holder string, every time.Duration, cancel context.CancelCauseFunc) {
+	t := time.NewTicker(every)
 	defer t.Stop()
 	for {
 		select {
@@ -572,6 +572,13 @@ func exportPrune(root string, keep int, d Deps) error {
 	}
 	fmt.Fprintf(d.Stdout, "removed %s, kept %d\n", plural(removed, "export"), len(exports)-removed)
 	return nil
+}
+
+func leaseRenew(d Deps) time.Duration {
+	if d.LeaseRenew > 0 {
+		return d.LeaseRenew
+	}
+	return exportLeaseRenew
 }
 
 func now(d Deps) time.Time {
