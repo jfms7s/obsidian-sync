@@ -61,6 +61,15 @@ func (e *exportEnv) chunk(vaultID string, data string) []byte {
 	return id
 }
 
+// anyKey returns the blob key of one stored chunk.
+func (e *exportEnv) anyKey() string {
+	for k := range e.content {
+		return k
+	}
+	e.t.Fatal("no chunks seeded")
+	return ""
+}
+
 func (e *exportEnv) deps(args ...func(*admin.Deps)) (admin.Deps, *bytes.Buffer) {
 	d, out := deps(e.t, e.st, e.blobs, "")
 	d.DatabaseURL = "file:/data/meta.db"
@@ -288,32 +297,38 @@ func TestExportFallsBackToCopyAcrossFilesystems(t *testing.T) {
 }
 
 // A blob already missing from the live store is listed, the rest is
-// exported, and the exit status is 3.
+// exported (linked, or copied with --copy), and the exit status is 3.
 func TestExportReportsMissingBlobs(t *testing.T) {
-	e := newExportEnv(t)
-	e.seed()
-	var gone string
-	for k := range e.content {
-		gone = k
-		break
-	}
-	if err := os.Remove(filepath.Join(e.blobRoot, gone)); err != nil {
-		t.Fatal(err)
-	}
-	out := filepath.Join(t.TempDir(), "x")
-	d, _ := e.deps()
-	err := admin.Run(ctx, []string{"export", "--out", out}, d)
-	var exit *admin.ExitError
-	if !errors.As(err, &exit) || exit.Code != 3 || !strings.Contains(err.Error(), "1 chunk blob") {
-		t.Fatalf("err = %v, want exit status 3 naming one missing blob", err)
-	}
-	m := readManifest(t, out)
-	missing, _ := m["missing"].([]any)
-	if len(missing) != 1 || missing[0].(map[string]any)["blob_key"] != gone {
-		t.Fatalf("manifest missing = %v, want %s", m["missing"], gone)
-	}
-	if m["linked"] != float64(len(e.content)-1) {
-		t.Fatalf("manifest = %v", m)
+	for name, tc := range map[string]struct {
+		args    []string
+		counter string
+	}{
+		"linked": {nil, "linked"},
+		"copied": {[]string{"--copy"}, "copied"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newExportEnv(t)
+			e.seed()
+			gone := e.anyKey()
+			if err := os.Remove(filepath.Join(e.blobRoot, gone)); err != nil {
+				t.Fatal(err)
+			}
+			out := filepath.Join(t.TempDir(), "x")
+			d, _ := e.deps()
+			err := admin.Run(ctx, append([]string{"export", "--out", out}, tc.args...), d)
+			var exit *admin.ExitError
+			if !errors.As(err, &exit) || exit.Code != admin.ExitMissingBlobs || !strings.Contains(err.Error(), "1 chunk blob") {
+				t.Fatalf("err = %v, want exit status 3 naming one missing blob", err)
+			}
+			m := readManifest(t, out)
+			missing, _ := m["missing"].([]any)
+			if len(missing) != 1 || missing[0].(map[string]any)["blob_key"] != gone {
+				t.Fatalf("manifest missing = %v, want %s", m["missing"], gone)
+			}
+			if m[tc.counter] != float64(len(e.content)-1) {
+				t.Fatalf("manifest = %v", m)
+			}
+		})
 	}
 }
 

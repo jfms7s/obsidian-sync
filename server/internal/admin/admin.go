@@ -74,6 +74,9 @@ type Deps struct {
 	// Link and Now replace os.Link and time.Now in tests; nil uses them.
 	Link func(oldname, newname string) error
 	Now  func() time.Time
+	// LeaseRenew replaces how often an export renews the maintenance lease
+	// in tests; zero uses the default.
+	LeaseRenew time.Duration
 }
 
 // commands maps "<group> <verb>" to its handler, called with the arguments
