@@ -1,5 +1,4 @@
-// Package blobtest is the behaviour every blob.Store implementation must have.
-package blobtest
+package blob_test
 
 import (
 	"bytes"
@@ -13,7 +12,9 @@ import (
 	"github.com/jfms7s/obsidian-sync/server/internal/blob"
 )
 
-func Run(t *testing.T, newStore func(t *testing.T) blob.Store) {
+// runContract is the behaviour every blob.Store implementation must have. A new
+// implementation gets the same suite by calling it from its own test.
+func runContract(t *testing.T, newStore func(t *testing.T) blob.Store) {
 	ctx := context.Background()
 
 	t.Run("put then get", func(t *testing.T) {

@@ -12,11 +12,10 @@ import (
 	"time"
 
 	"github.com/jfms7s/obsidian-sync/server/internal/blob"
-	"github.com/jfms7s/obsidian-sync/server/internal/blob/blobtest"
 )
 
 func TestFS(t *testing.T) {
-	blobtest.Run(t, func(t *testing.T) blob.Store {
+	runContract(t, func(t *testing.T) blob.Store {
 		s, err := blob.NewFS(t.TempDir())
 		if err != nil {
 			t.Fatal(err)
@@ -31,7 +30,7 @@ func TestFSFailedPutLeavesNoFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := io.MultiReader(bytes.NewReader([]byte("partial")), errReader{})
+	r := io.MultiReader(bytes.NewReader([]byte("partial")), failingReader{})
 	if err := s.Put(context.Background(), "v1/ab/abcd", r); err == nil {
 		t.Fatal("expected the reader's error")
 	}
@@ -243,10 +242,6 @@ func TestWalkKeysStopsWhenContextEnds(t *testing.T) {
 		t.Fatalf("err = %v, want context.Canceled", err)
 	}
 }
-
-type errReader struct{}
-
-func (errReader) Read([]byte) (int, error) { return 0, errors.New("connection reset") }
 
 func regularFiles(t *testing.T, root string) []string {
 	t.Helper()
