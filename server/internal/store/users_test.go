@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -250,5 +251,54 @@ func TestUserFootprint(t *testing.T) {
 	}
 	if fp != (store.Footprint{Devices: 1, Vaults: 2, Versions: 2, Blobs: 2}) {
 		t.Fatalf("footprint = %+v", fp)
+	}
+}
+
+// A device id or token hash is never reused: a second device with either
+// is refused with ErrExists and the first device is unchanged.
+func TestCreateDeviceRejectsDuplicates(t *testing.T) {
+	st, _ := storetest.New(t)
+	u := storetest.SeedUser(t, st, "alice")
+	hash := bytes.Repeat([]byte{9}, 32)
+	dev := store.Device{ID: ids.New(), UserID: u.ID, Name: "laptop"}
+	noErr(t, st.CreateDevice(ctx, dev, hash))
+	for name, d := range map[string]struct {
+		dev  store.Device
+		hash []byte
+	}{
+		"same token": {store.Device{ID: ids.New(), UserID: u.ID, Name: "phone"}, hash},
+		"same id":    {store.Device{ID: dev.ID, UserID: u.ID, Name: "phone"}, bytes.Repeat([]byte{7}, 32)},
+	} {
+		if err := st.CreateDevice(ctx, d.dev, d.hash); !errors.Is(err, store.ErrExists) {
+			t.Errorf("%s: err = %v, want ErrExists", name, err)
+		}
+	}
+	devices, err := st.ListDevices(ctx, u.ID)
+	if err != nil || len(devices) != 1 || devices[0].Name != "laptop" {
+		t.Fatalf("devices = %+v, err %v; want only the laptop", devices, err)
+	}
+}
+
+// ServerStats counts users, vaults, devices that are not revoked, and the
+// bytes stored over every vault.
+func TestServerStats(t *testing.T) {
+	st, _ := storetest.New(t)
+	empty, err := st.ServerStats(ctx)
+	if err != nil || empty != (store.ServerStats{}) {
+		t.Fatalf("empty stats = %+v, err %v", empty, err)
+	}
+	alice := storetest.SeedUser(t, st, "alice")
+	bob := storetest.SeedUser(t, st, "bob")
+	for i, u := range []store.User{alice, bob} {
+		v := storetest.SeedVault(t, st, u.ID)
+		storetest.SeedChunk(t, st, v.ID, storetest.ChunkID(1), int64(10*(i+1)))
+	}
+	for i, userID := range []string{alice.ID, alice.ID, bob.ID} {
+		noErr(t, st.CreateDevice(ctx, store.Device{ID: fmt.Sprint("d", i), UserID: userID}, []byte{byte(i)}))
+	}
+	noErr(t, st.RevokeDevice(ctx, alice.ID, "d0"))
+	got, err := st.ServerStats(ctx)
+	if want := (store.ServerStats{Users: 2, Vaults: 2, DevicesActive: 2, StorageUsedBytes: 30}); err != nil || got != want {
+		t.Fatalf("stats = %+v, err %v; want %+v", got, err, want)
 	}
 }
