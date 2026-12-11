@@ -21,6 +21,17 @@ async function tempDir(): Promise<string> {
   return d;
 }
 
+/** Runs fn with path's mode set to mode, then puts the old mode back (so the folder can be cleaned up). */
+async function withMode(path: string, mode: number, fn: () => Promise<void>): Promise<void> {
+  const was = (await stat(path)).mode & 0o7777;
+  await chmod(path, mode);
+  try {
+    await fn();
+  } finally {
+    await chmod(path, was);
+  }
+}
+
 const bytes = (s: string) => new TextEncoder().encode(s);
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -298,6 +309,83 @@ describe('FsAdapter on a real disk', () => {
     await expect(adapter.stat('a.md')).rejects.toThrow(/another folder now/);
     await expect(adapter.read('a.md')).rejects.toThrow(/another folder now/);
     off();
+  });
+
+  // Root ignores permissions, so these only mean something for another user.
+  const asRoot = process.getuid?.() === 0;
+
+  it.skipIf(asRoot)('fails, rather than taking its files for deleted, when a folder cannot be read', async () => {
+    const root = await tempDir();
+    await put(root, 'a.md', 'a');
+    await put(root, 'locked/b.md', 'b');
+    await put(root, 'locked/sub/c.md', 'c');
+    const adapter = await FsAdapter.create(root);
+    await withMode(join(root, 'locked'), 0o000, async () => {
+      await expect(adapter.list()).rejects.toMatchObject({ code: 'EACCES' });
+      await expect(adapter.stat('locked/b.md')).rejects.toMatchObject({ code: 'EACCES' });
+      await expect(adapter.read('locked/sub/c.md')).rejects.toMatchObject({ code: 'EACCES' });
+    });
+    expect(await adapter.list()).toEqual(['a.md', 'locked/b.md', 'locked/sub/c.md']);
+  });
+
+  it.skipIf(asRoot)('fails to read a file it may not read, instead of saying it is not there', async () => {
+    const root = await tempDir();
+    await put(root, 'private.md', 'secret');
+    const adapter = await FsAdapter.create(root);
+    await withMode(join(root, 'private.md'), 0o000, async () => {
+      expect(await adapter.stat('private.md')).toMatchObject({ path: 'private.md', size: 6 });
+      await expect(adapter.read('private.md')).rejects.toMatchObject({ code: 'EACCES' });
+    });
+  });
+
+  it('fails, rather than saying a file is gone, once the vault folder itself is gone', async () => {
+    const root = await tempDir();
+    await put(root, 'a.md', 'a');
+    const adapter = await FsAdapter.create(root);
+    await rm(root, { recursive: true });
+    await expect(adapter.stat('a.md')).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(adapter.read('a.md')).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(adapter.list()).rejects.toThrow(/is gone or is another folder now/);
+  });
+
+  it('counts a folder as there only when a file is in it at some depth', async () => {
+    const root = await tempDir();
+    await put(root, 'a/b/c/note.md', 'n');
+    await mkdir(join(root, 'empty/deeper/still'), { recursive: true });
+    const adapter = await FsAdapter.create(root);
+    expect(await adapter.hasFolder('a')).toBe(true);
+    expect(await adapter.hasFolder('a/b')).toBe(true);
+    expect(await adapter.hasFolder('empty')).toBe(false);
+    expect(await adapter.hasFolder('missing')).toBe(false);
+  });
+
+  it('writes a file where only empty folders stand, and refuses where a folder holds a file', async () => {
+    const root = await tempDir();
+    await mkdir(join(root, 'x.md/sub'), { recursive: true });
+    await put(root, 'full.md/inside.md', 'keep');
+    const adapter = await FsAdapter.create(root);
+    expect(await adapter.write('x.md', bytes('now a note'))).toBe(true);
+    expect(await readFile(join(root, 'x.md'), 'utf8')).toBe('now a note');
+    await expect(adapter.write('full.md', bytes('x'))).rejects.toThrow(/EISDIR: full.md is a folder/);
+    expect(await readFile(join(root, 'full.md/inside.md'), 'utf8')).toBe('keep');
+  });
+
+  it('renames a file to another spelling of its own name (NFD to NFC) in place', async () => {
+    const root = await tempDir();
+    const nfd = 'café.md'.normalize('NFD');
+    const nfc = 'café.md'.normalize('NFC');
+    await put(root, nfd, 'top');
+    await put(root, `dir/${nfd}`, 'nested');
+    const adapter = await FsAdapter.create(root);
+
+    expect(await adapter.rename(nfd, nfc)).toBe(true);
+    expect(await adapter.rename(`dir/${nfd}`, `dir/${nfc}`)).toBe(true);
+    expect(await readdir(root)).toEqual(expect.arrayContaining([nfc, 'dir']));
+    expect(await readdir(root)).not.toContain(nfd);
+    expect(await readdir(join(root, 'dir'))).toEqual([nfc]);
+    expect(await readFile(join(root, nfc), 'utf8')).toBe('top');
+    expect(await readFile(join(root, 'dir', nfc), 'utf8')).toBe('nested');
+    expect(await adapter.list()).toEqual([nfc, `dir/${nfc}`]);
   });
 
   it('opens a vault through a link to it', async () => {
