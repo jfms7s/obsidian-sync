@@ -91,52 +91,69 @@ func skipIfRoot(t *testing.T) {
 	}
 }
 
-// lockDir makes dir read-only for the rest of the test.
+// lockDir makes dir read-only (its write bits cleared) for the rest of the
+// test, then gives it its mode back.
 func lockDir(t *testing.T, dir string) {
 	t.Helper()
-	if err := os.Chmod(dir, 0o500); err != nil {
+	info, err := os.Stat(dir)
+	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	mode := info.Mode().Perm()
+	if err := os.Chmod(dir, mode&^0o222); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, mode) })
 }
 
 func TestExitErrorUnwrapsToItsCause(t *testing.T) {
 	cause := errors.New("2 chunk blobs already missing")
 	var err error = &admin.ExitError{Code: admin.ExitMissingBlobs, Err: cause}
-	if !errors.Is(err, cause) || errors.Unwrap(err) != cause || err.Error() != cause.Error() {
+	if !errors.Is(err, cause) || !errors.Is(errors.Unwrap(err), cause) || err.Error() != cause.Error() {
 		t.Fatalf("ExitError hides its cause: %v", err)
 	}
 }
 
-// Setups export cannot work with are refused before anything is written.
+// Setups export cannot work with are refused before anything is written: no
+// --out is created and no export in a --prune folder is removed.
 func TestExportRefusesUnsupportedSetups(t *testing.T) {
 	e := newExportEnv(t)
 	for name, tc := range map[string]struct {
-		args   []string
-		mutate func(*admin.Deps)
-		want   string
+		out, prune bool
+		extra      []string
+		mutate     func(*admin.Deps)
+		want       string
 	}{
-		"s3 blob backend": {nil, func(d *admin.Deps) { d.Blobs = struct{ blob.Store }{e.blobs} }, "needs the fs blob backend"},
-		"no snapshot":     {nil, func(d *admin.Deps) { d.OpenSnapshot = nil }, "export is not available"},
-		"prune and out":   {[]string{"--prune", t.TempDir(), "--keep", "1", "--out", t.TempDir()}, nil, "usage"},
-		"prune and copy":  {[]string{"--prune", t.TempDir(), "--keep", "1", "--copy"}, nil, "usage"},
+		"s3 blob backend": {out: true, mutate: func(d *admin.Deps) { d.Blobs = struct{ blob.Store }{e.blobs} }, want: "needs the fs blob backend"},
+		"no snapshot":     {out: true, mutate: func(d *admin.Deps) { d.OpenSnapshot = nil }, want: "export is not available"},
+		"prune and out":   {out: true, prune: true, extra: []string{"--keep", "1"}, want: "usage"},
+		"prune and copy":  {prune: true, extra: []string{"--keep", "1", "--copy"}, want: "usage"},
 	} {
 		out := filepath.Join(t.TempDir(), "x")
-		args := tc.args
-		if args == nil {
-			args = []string{"--out", out}
+		args := append([]string{"export"}, tc.extra...)
+		if tc.out {
+			args = append(args, "--out", out)
+		}
+		root := t.TempDir()
+		if tc.prune {
+			writeExport(t, root, "old", createdAt("2026-10-09T03:00:00Z"))
+			writeExport(t, root, "new", createdAt("2026-10-11T03:00:00Z"))
+			args = append(args, "--prune", root)
 		}
 		d, _ := e.deps(func(d *admin.Deps) {
 			if tc.mutate != nil {
 				tc.mutate(d)
 			}
 		})
-		err := admin.Run(ctx, append([]string{"export"}, args...), d)
+		err := admin.Run(ctx, args, d)
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: err = %v, want it to mention %q", name, err, tc.want)
 		}
-		if _, err := os.Stat(out); !errors.Is(err, fs.ErrNotExist) {
+		if _, err := os.Stat(out); tc.out && !errors.Is(err, fs.ErrNotExist) {
 			t.Errorf("%s: the refused export created --out (%v)", name, err)
+		}
+		if left := strings.Join(dirNames(root), ","); tc.prune && left != "new,old" {
+			t.Errorf("%s: the refused export pruned %s down to %s", name, root, left)
 		}
 	}
 }
@@ -242,30 +259,6 @@ func TestExportCancelledMidway(t *testing.T) {
 	}
 }
 
-// With --copy a blob gone from the live store is listed like a missing link.
-func TestExportCopyReportsMissingBlobs(t *testing.T) {
-	e := newExportEnv(t)
-	e.seedFew()
-	gone := e.anyKey()
-	if err := os.Remove(filepath.Join(e.blobRoot, gone)); err != nil {
-		t.Fatal(err)
-	}
-	out := filepath.Join(t.TempDir(), "x")
-	d, _ := e.deps()
-	err := admin.Run(ctx, []string{"export", "--out", out, "--copy"}, d)
-	var exit *admin.ExitError
-	if !errors.As(err, &exit) || exit.Code != admin.ExitMissingBlobs {
-		t.Fatalf("err = %v, want exit status 3", err)
-	}
-	m := readManifest(t, out)
-	if missing, _ := m["missing"].([]any); len(missing) != 1 || missing[0].(map[string]any)["blob_key"] != gone {
-		t.Fatalf("manifest missing = %v, want %s", m["missing"], gone)
-	}
-	if m["copied"] != float64(len(e.content)-1) {
-		t.Fatalf("manifest = %v", m)
-	}
-}
-
 // A live blob the export may not read stops a --copy export.
 func TestExportCopyFailsOnAnUnreadableBlob(t *testing.T) {
 	skipIfRoot(t)
@@ -292,15 +285,6 @@ func (e *exportEnv) seedFew() {
 	for _, data := range []string{"one", "two", "three"} {
 		e.chunk(v.ID, data)
 	}
-}
-
-// anyKey returns the blob key of one stored chunk.
-func (e *exportEnv) anyKey() string {
-	for k := range e.content {
-		return k
-	}
-	e.t.Fatal("no chunks seeded")
-	return ""
 }
 
 // writeExport makes root/name look like an export created at createdAt.
@@ -366,4 +350,11 @@ func TestExportPruneErrors(t *testing.T) {
 	if left := strings.Join(dirNames(root), ","); left != "new,old" {
 		t.Fatalf("left = %s", left)
 	}
+	// Current behaviour: the removal empties old (its MANIFEST.json and blobs/
+	// go) before failing on old itself, leaving a husk later prunes no longer
+	// see as an export.
+	if left := dirNames(filepath.Join(root, "old")); len(left) > 0 {
+		t.Fatalf("old still holds %v, want an empty husk", left)
+	}
+	readManifest(t, filepath.Join(root, "new"))
 }

@@ -7,12 +7,10 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/jfms7s/obsidian-sync/server/internal/admin"
-	"github.com/jfms7s/obsidian-sync/server/internal/jobs"
 	"github.com/jfms7s/obsidian-sync/server/internal/store"
 )
 
@@ -54,7 +52,6 @@ func TestExportStopsWhenTheLeaseIsLost(t *testing.T) {
 type leaseLoser struct {
 	*store.Store
 	renewErr error
-	calls    atomic.Int32
 	armed    chan struct{}
 	arm      sync.Once
 	lostOnce sync.Once
@@ -118,17 +115,26 @@ func TestExportCancelledBeforeTheLease(t *testing.T) {
 	}
 	wantNothingKept(t, out, false)
 
-	if ok, _ := e.st.AcquireLease(ctx, jobs.LeaseName, "serve-runner", time.Hour); !ok {
-		t.Fatal("setup: lease not taken")
-	}
+	// Maintenance holds the lease, and asking for it ignores the context: only
+	// the export's own wait can notice the context ending. An export that
+	// polled on regardless would give up only at --wait, with another error.
+	d.Store = leaseHeld{e.st}
 	short, stop := context.WithTimeout(ctx, 100*time.Millisecond)
 	defer stop()
 	start := time.Now()
 	err := admin.Run(short, []string{"export", "--out", out, "--wait", "1m"}, d)
-	if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 30*time.Second {
+	if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 5*time.Second {
 		t.Fatalf("waiting for maintenance: err = %v after %v, want the context's end", err, time.Since(start))
 	}
 	wantNothingKept(t, out, false)
+}
+
+// leaseHeld is the real store with the maintenance lease always held by
+// someone else.
+type leaseHeld struct{ *store.Store }
+
+func (leaseHeld) AcquireLease(context.Context, string, string, time.Duration) (bool, error) {
+	return false, nil
 }
 
 // A lease the export cannot give back is only a warning: it expires.
