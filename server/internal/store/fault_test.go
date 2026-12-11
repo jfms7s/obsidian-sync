@@ -99,6 +99,8 @@ func putBundle(f fixture, bundle string) error {
 
 func TestAccountWritesRollBackOnFailure(t *testing.T) {
 	runFaultCases(t, []faultCase{
+		{name: "CreateVault row", event: "INSERT ON vaults", want: "create vault: ",
+			run: createVault2, check: expectOnlyFixtureVault},
 		{name: "CreateVault owner", event: "INSERT ON vault_members", want: "add owner: ",
 			run: createVault2, check: expectOnlyFixtureVault},
 		{name: "CreateVault key", event: "INSERT ON vault_keys", want: "store vault key: ",
@@ -130,6 +132,8 @@ func TestTOTPWritesRollBackOnFailure(t *testing.T) {
 	runFaultCases(t, []faultCase{
 		{name: "EnableTOTP clear codes", event: "DELETE ON totp_recovery_codes", want: "delete recovery codes: ",
 			prep: enableTOTP, run: enable, check: expectTOTPOn},
+		{name: "EnableTOTP secret", event: "UPDATE ON users", want: "enable totp: ",
+			run: enable, check: expectTOTPOff},
 		{name: "EnableTOTP store code", event: "INSERT ON totp_recovery_codes", want: "store recovery code: ",
 			run: enable, check: expectTOTPOff},
 		{name: "DisableTOTP", event: "UPDATE ON users", want: "disable totp: ", prep: enableTOTP,

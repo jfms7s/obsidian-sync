@@ -98,6 +98,12 @@ var vaultCalls = []cancelledCall{
 }
 
 var maintenanceCalls = []cancelledCall{
+	{"Ping", "", func(c context.Context, st *store.Store) error { return st.Ping(c) }},
+	{"Snapshot", "snapshot: ", func(c context.Context, st *store.Store) error {
+		return st.Snapshot(c, "/nonexistent-obsync-dir/snapshot.db")
+	}},
+	{"ChunkRefs", "list chunks: ", func(c context.Context, st *store.Store) error { return errOf(st.ChunkRefs(c)) }},
+	{"ExportCounts", "count rows: ", func(c context.Context, st *store.Store) error { return errOf(st.ExportCounts(c)) }},
 	{"Migrate", "create schema_migrations: ", func(c context.Context, st *store.Store) error { return st.Migrate(c) }},
 	{"AcquireLease", "acquire lease: ", func(c context.Context, st *store.Store) error {
 		return errOf(st.AcquireLease(c, "gc", "me", time.Minute))
@@ -106,6 +112,9 @@ var maintenanceCalls = []cancelledCall{
 	{"ReleaseLease", "release lease: ", func(c context.Context, st *store.Store) error { return st.ReleaseLease(c, "gc", "me") }},
 	{"Prune trash", "find expired trash: ", func(c context.Context, st *store.Store) error {
 		return errOf(st.Prune(c, store.PrunePolicy{TrashCutoffMs: 1}))
+	}},
+	{"Prune max versions", "begin transaction: ", func(c context.Context, st *store.Store) error {
+		return errOf(st.Prune(c, store.PrunePolicy{MaxVersions: 1}))
 	}},
 	{"DeadChunks", "dead chunks: ", func(c context.Context, st *store.Store) error { return errOf(st.DeadChunks(c, 1, 10)) }},
 	{"BlobKeysExist", "look up blob keys: ", func(c context.Context, st *store.Store) error {
