@@ -102,9 +102,9 @@ jobs:
           test "$(docker run --rm obsync-cli:ci --version)" = "$(jq -r .version manifest.json)"
           test "$(docker run --rm --entrypoint id obsync-cli:ci -u)" = 1000
 
-  # Report-only: never gates the build; fragments feed the quality-report image.
+  # Blocking on PRs: the ratchet fails when a metric is worse than .quality-baseline.json.
   quality:
-    name: Code quality (report-only, eng-metrics-lab)
+    name: Code quality gate (eng-metrics-lab)
     # Waits for the checks, which write the coverage fragments; still runs when
     # they fail (the report then has no coverage), but not when cancelled.
     needs: [checks]
@@ -148,6 +148,7 @@ jobs:
           merge-multiple: true
           path: .quality
         continue-on-error: true
-      - name: Code quality (report-only)
-        uses: jfms7s/eng-metrics-lab/action@v0
-        continue-on-error: true
+      - name: Code quality gate
+        uses: jfms7s/eng-metrics-lab/action@57f15dce9279b2d7c082883380d51f7b9eb723e4 # v0.5.0
+        with:
+          image: ghcr.io/jfms7s/quality-report:0.5.0@sha256:e71936c03ba63e7df2dc59178ce4cc351d95b58eecba936d5aaacb5ac4f93779
