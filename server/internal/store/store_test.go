@@ -3,6 +3,8 @@ package store_test
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -100,5 +102,27 @@ func TestBundledSQLiteVersion(t *testing.T) {
 	}
 	if got != store.BundledSQLiteVersion {
 		t.Fatalf("bundled SQLite is %s, the driver file names %s: check https://www.sqlite.org/cves.html for %s, then update bundledSQLiteVersion", got, store.BundledSQLiteVersion, got)
+	}
+}
+
+// A database in a directory that does not exist fails Open with the
+// driver's error instead of creating anything.
+func TestOpenFailsInAMissingDirectory(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "missing")
+	_, err := store.Open(context.Background(), store.Options{URL: "file:" + filepath.Join(dir, "meta.db")})
+	if err == nil || !strings.HasPrefix(err.Error(), "set busy_timeout: ") {
+		t.Fatalf("err = %v, want a set busy_timeout error", err)
+	}
+	if _, statErr := os.Stat(dir); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("stat %s: %v, want it still missing", dir, statErr)
+	}
+}
+
+// An in-memory database cannot run in WAL mode (and would vanish with its
+// connection), so Open refuses it instead of running without WAL.
+func TestOpenRefusesAnInMemoryDatabase(t *testing.T) {
+	_, err := store.Open(context.Background(), store.Options{URL: "file::memory:"})
+	if err == nil || err.Error() != `enable WAL: journal mode is "memory"` {
+		t.Fatalf("err = %v, want WAL refused", err)
 	}
 }
