@@ -3,6 +3,8 @@ package store
 import (
 	"context"
 	"database/sql"
+	"fmt"
+	"sync/atomic"
 	"testing"
 )
 
@@ -63,6 +65,28 @@ func CountRows(tb testing.TB, s *Store, table string) int {
 		tb.Fatalf("count %s: %v", table, err)
 	}
 	return n
+}
+
+// ExecSQL runs query on the store's connection, failing tb if it fails.
+func ExecSQL(tb testing.TB, s *Store, query string) {
+	tb.Helper()
+	if _, err := s.db.ExecContext(context.Background(), query); err != nil {
+		tb.Fatalf("exec %q: %v", query, err)
+	}
+}
+
+// InjectedFailure is the error message of a write FailWrites makes fail.
+const InjectedFailure = "injected failure"
+
+var faultTriggers atomic.Int64
+
+// FailWrites makes every write matching event fail with InjectedFailure, as a
+// full disk or an I/O error would. event is a trigger event, such as
+// "INSERT ON vault_members" or "UPDATE ON vaults WHEN NEW.seq != OLD.seq".
+func FailWrites(tb testing.TB, s *Store, event string) {
+	tb.Helper()
+	ExecSQL(tb, s, fmt.Sprintf(`CREATE TRIGGER fail_%d BEFORE %s BEGIN SELECT RAISE(ABORT, '%s'); END`,
+		faultTriggers.Add(1), event, InjectedFailure))
 }
 
 // LastChunkActivityQuery is the query LastChunkActivity runs.
