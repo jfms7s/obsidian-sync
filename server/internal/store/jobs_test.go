@@ -237,6 +237,48 @@ func TestPruneDoesTrashHistoryAndMaxVersionsInOneCall(t *testing.T) {
 	}
 }
 
+// restoreOtherFiles is a trigger that, when purgeTrash locks a file (a no-op
+// update of its head), points every other file's head back at its newest
+// content version: a restore committed by a device after the trash scan but
+// before that file's purge.
+const restoreOtherFiles = `CREATE TRIGGER restore_other_files AFTER UPDATE OF head_version_id ON files
+WHEN NEW.head_version_id = OLD.head_version_id
+BEGIN
+  UPDATE files SET head_version_id = (SELECT v.version_id FROM versions v
+    WHERE v.vault_id = files.vault_id AND v.file_id = files.file_id AND v.deleted = 0 ORDER BY v.seq DESC LIMIT 1)
+  WHERE vault_id = NEW.vault_id AND file_id != NEW.file_id;
+END`
+
+// A file restored after the trash scan found it is not purged: its history
+// stays, while the file purged first loses its content version.
+func TestPurgeTrashSkipsAFileRestoredSinceTheScan(t *testing.T) {
+	f := newFixture(t)
+	for _, b := range []byte{1, 2} {
+		v := storetest.MustCommit(t, f.st, storetest.NewVersion(f.vault.ID, storetest.FileID(b), nil, storetest.ChunkID(b)))
+		deleteFile(t, f, storetest.FileID(b), v.VersionID)
+	}
+	f.clk.Advance(31 * day)
+	store.ExecSQL(t, f.st, restoreOtherFiles)
+
+	stats, err := f.st.Prune(ctx, store.PrunePolicy{TrashCutoffMs: historyCutoff(f)})
+	if err != nil || stats.FilesPurged != 1 {
+		t.Fatalf("stats = %+v, err %v; want one file purged", stats, err)
+	}
+	heads, _ := f.st.Heads(ctx, f.vault.ID, nil, 10)
+	if len(heads) != 2 || heads[0].Deleted == heads[1].Deleted {
+		t.Fatalf("heads = %+v, want one tombstone and one restored file", heads)
+	}
+	for _, h := range heads {
+		want := 2 // the restored file keeps its content version and tombstone
+		if h.Deleted {
+			want = 1 // the purged file keeps only its tombstone
+		}
+		if hist, _ := f.st.History(ctx, f.vault.ID, h.FileID); len(hist) != want {
+			t.Errorf("file %x: %d versions, want %d", h.FileID[:1], len(hist), want)
+		}
+	}
+}
+
 func TestDeadChunks(t *testing.T) {
 	f := newFixture(t) // seeds chunks 1-4 at the fixture's start time
 	start := f.clk.Now().UnixMilli()

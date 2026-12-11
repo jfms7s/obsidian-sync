@@ -212,3 +212,24 @@ func expectTOTPOnChangesNothing(t *testing.T, st *store.Store, userID string) {
 		t.Fatal("recovery codes replaced with TOTP off")
 	}
 }
+
+// An empty secret is refused before anything is stored, and an unknown
+// account is not found.
+func TestTOTPRejectsEmptySecretsAndUnknownUsers(t *testing.T) {
+	st, _ := storetest.New(t)
+	u := storetest.SeedUser(t, st, "alice")
+	if err := st.EnableTOTP(ctx, u.ID, nil, 1, nil); !errors.Is(err, store.ErrInvalid) {
+		t.Errorf("enable with an empty secret: err = %v, want ErrInvalid", err)
+	}
+	if ok, err := st.SetPendingTOTP(ctx, u.ID, []byte{}); ok || !errors.Is(err, store.ErrInvalid) {
+		t.Errorf("begin with an empty secret: ok=%v err=%v, want ErrInvalid", ok, err)
+	}
+	if got, _ := st.TOTP(ctx, u.ID); got.Secret != nil || got.PendingSecret != nil {
+		t.Errorf("state after refused calls = %+v, want TOTP off", got)
+	}
+	expectNotFound(t, st.EnableTOTP(ctx, ids.New(), []byte("s"), 1, nil), "enable for an unknown user")
+	expectNotFound(t, st.DisableTOTP(ctx, ids.New()), "disable for an unknown user")
+	if ok, err := st.SetPendingTOTP(ctx, ids.New(), []byte("s")); ok || err != nil {
+		t.Errorf("begin for an unknown user: ok=%v err=%v, want false", ok, err)
+	}
+}

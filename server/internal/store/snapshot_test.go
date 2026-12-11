@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/jfms7s/obsidian-sync/server/internal/store"
@@ -95,5 +96,22 @@ func TestSnapshotRefusesAnExistingFile(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(dst); string(b) != "keep me" {
 		t.Fatalf("existing file changed: %q", b)
+	}
+}
+
+// A destination Snapshot cannot even look at (its parent is a file) fails
+// with a snapshot error, not ErrExists, and writes nothing.
+func TestSnapshotFailsUnderAFile(t *testing.T) {
+	st, _ := storetest.New(t)
+	parent := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(parent, []byte("keep me"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := st.Snapshot(ctx, filepath.Join(parent, "meta.db"))
+	if err == nil || errors.Is(err, store.ErrExists) || !strings.HasPrefix(err.Error(), "snapshot: ") {
+		t.Fatalf("err = %v, want a snapshot error", err)
+	}
+	if b, _ := os.ReadFile(parent); string(b) != "keep me" {
+		t.Fatalf("parent file changed: %q", b)
 	}
 }
