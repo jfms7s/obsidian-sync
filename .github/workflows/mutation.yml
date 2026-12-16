@@ -63,14 +63,9 @@ jobs:
           path: ~/.cache/gremlins-bin
           key: gremlins-${{ env.GREMLINS_VERSION }}-${{ runner.os }}-${{ runner.arch }}
 
-      # Gremlins v0.7.0 needs Go 1.27 to build: GOTOOLCHAIN=auto fetches it for the
-      # install if go.mod's toolchain is older (setup-go exports GOTOOLCHAIN=local). The
-      # mutants themselves run on go.mod's toolchain from setup-go.
       - name: Install Gremlins
         id: install-gremlins
         if: steps.gremlins-cache.outputs.cache-hit != 'true'
-        env:
-          GOTOOLCHAIN: auto
         run: GOBIN="$HOME/.cache/gremlins-bin" go install "github.com/go-gremlins/gremlins/cmd/gremlins@$GREMLINS_VERSION"
 
       - name: Add Gremlins to PATH
@@ -148,8 +143,6 @@ jobs:
       - name: Install Gremlins
         id: install-gremlins
         if: steps.gremlins-cache.outputs.cache-hit != 'true'
-        env:
-          GOTOOLCHAIN: auto
         run: GOBIN="$HOME/.cache/gremlins-bin" go install "github.com/go-gremlins/gremlins/cmd/gremlins@$GREMLINS_VERSION"
 
       - name: Add Gremlins to PATH
