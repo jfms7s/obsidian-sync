@@ -1,5 +1,4 @@
-// Which files in the vault's configuration folder sync (the settings layer,
-// slice one: spec 2026-10-11-settings-layer-design). The folder holds this
+// Which files in the vault's configuration folder sync (the settings layer). The folder holds this
 // device's settings and its plugins' code, and Obsidian runs that code, so
 // the rule is an allowlist of exact names, never a glob or a prefix:
 // Obsidian's five core settings files directly in the folder, and the

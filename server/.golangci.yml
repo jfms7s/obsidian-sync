@@ -55,10 +55,6 @@ linters:
       # with the presets above deciding which calls are exempt.
       - linters: [gosec]
         text: "G104:"
-      # G115 (integer conversion overflow): the conversions are between the
-      # database's non-negative int/int64 columns (seq, size, epoch) and the
-      # protobuf schema's unsigned fields, and argon2 parameters whose bit
-      # width parseHash checks first. Wrapping would need a corrupt database.
       # G115 (integer conversion overflow), only where the conversions are:
       # the database's non-negative int/int64 columns (seq, size, epoch) to and
       # from the protobuf schema's unsigned fields (api, hub), and argon2

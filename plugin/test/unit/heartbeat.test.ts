@@ -1,4 +1,4 @@
-// The plugin's heartbeat that obsync-cli pauses for (spec D4).
+// The plugin's heartbeat that obsync-cli pauses for.
 import { describe, expect, it } from 'vitest';
 import { HEARTBEAT_INTERVAL_MS, HEARTBEAT_STALE_MS, HEARTBEAT_STOP_WAIT_MS, isFresh, parseHeartbeat, startHeartbeat, type HeartbeatSink } from '../../src/shell/heartbeat';
 import { ManualClock } from '../../src/util/clock';

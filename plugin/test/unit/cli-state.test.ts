@@ -1,5 +1,5 @@
 // obsync-cli's state: LocalState over fake-indexeddb, saved as a JSON
-// snapshot and loaded again on start (spec D3).
+// snapshot and loaded again on start.
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';

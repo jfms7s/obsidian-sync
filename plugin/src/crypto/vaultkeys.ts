@@ -1,5 +1,5 @@
 // Vault keys: the naming key (epoch 0), the epoch keys K_e, their HKDF
-// subkeys, and sealing to a member's X25519 public key (spec §6.3).
+// subkeys, and sealing to a member's X25519 public key.
 import { ed25519, x25519 } from '@noble/curves/ed25519.js';
 import { concat, equalBytes } from '../util/bytes';
 import type { Random } from '../util/random';

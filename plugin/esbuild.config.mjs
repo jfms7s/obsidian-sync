@@ -39,7 +39,7 @@ export const options = optionsFor(mode);
 const manifest = JSON.parse(readFileSync(here('../manifest.json'), 'utf8'));
 
 /**
- * obsync-cli (plugin/cli/, spec 2026-10-11): one ES module for Node with
+ * obsync-cli (plugin/cli/): one ES module for Node with
  * every dependency inlined, so `node obsync-cli.mjs` is all it takes.
  */
 export function cliOptions() {

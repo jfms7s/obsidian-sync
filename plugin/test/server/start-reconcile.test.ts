@@ -1,4 +1,4 @@
-// A start, or a reconnect, reconciles once (spec §5.6): the reconcile is a
+// A start, or a reconnect, reconciles once: the reconcile is a
 // full heads listing and a pass over every local file, so doing it twice
 // for one event doubles the cost of every start on a phone.
 import { expect, it } from 'vitest';

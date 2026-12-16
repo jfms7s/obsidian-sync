@@ -1,4 +1,4 @@
-// Reconcile (spec §5.6): catching what events missed.
+// Reconcile: catching what events missed.
 import { describe, expect, it, vi } from 'vitest';
 import type { FileRecord } from '../../src/state/store';
 import { toHex } from '../../src/util/bytes';

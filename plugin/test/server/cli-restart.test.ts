@@ -1,4 +1,4 @@
-// obsync-cli restarts from its state snapshot (spec D3): an unchanged
+// obsync-cli restarts from its state snapshot: an unchanged
 // folder costs no commits, and a crash that loses the last cycle's state
 // replays it without a conflict copy or a duplicate version.
 import { mkdtemp, rm } from 'node:fs/promises';

@@ -1,5 +1,4 @@
-// Obsidian's settings files from other devices (the settings layer, spec
-// 2026-10-11-settings-layer-design D4 and D6). Obsidian keeps its settings
+// Obsidian's settings files from other devices (the settings layer). Obsidian keeps its settings
 // in memory and rewrites a whole file whenever the user changes any one
 // setting, so after a remote version is written here and before Obsidian
 // restarts, its next write would put this device's stale copy back plus the

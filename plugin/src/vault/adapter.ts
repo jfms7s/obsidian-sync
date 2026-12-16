@@ -1,5 +1,5 @@
-// The engine's only view of the local vault. Plan 3 implements it over
-// Obsidian's Vault/DataAdapter; tests use MemoryAdapter.
+// The engine's only view of the local vault. The plugin shell implements it
+// over Obsidian's Vault/DataAdapter; tests use MemoryAdapter.
 
 export interface FileStat {
   /** The path as stored (on a case-insensitive file system it may differ in case from the one asked for). */

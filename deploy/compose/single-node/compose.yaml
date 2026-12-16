@@ -79,12 +79,8 @@ networks:
     driver: bridge
     ipam:
       config:
-        # An explicit subnet, chosen to stay clear of Docker's default pools
-        # (172.17.0.0/16 to 172.31.0.0/16, 192.168.0.0/20), of Podman's (10.88.0.0/16
-        # and the 10.89.0.0/16 pool its networks are carved from) and of the
-        # ranges home routers and VPN clients usually hand out (192.168.x.0/24,
-        # 10.0.0.0/24, 10.8.0.0/24), so the stack never collides with an
-        # address already routed on the host.
+        # Explicit subnet, chosen to avoid Docker's and Podman's default pools and
+        # common router and VPN ranges, so it never collides with a host route.
         - subnet: 10.241.0.0/24
           gateway: 10.241.0.1
           # Containers without a fixed address are numbered from the upper

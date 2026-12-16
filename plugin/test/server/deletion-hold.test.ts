@@ -1,4 +1,4 @@
-// A large local deletion (owner decision 2026-10-09): more than 50 files and
+// A large local deletion: more than 50 files and
 // more than 20% of the synced files deleted at once are held on this device
 // until the user deletes them everywhere or restores them here.
 import { describe, expect, it } from 'vitest';

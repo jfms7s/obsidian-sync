@@ -30,8 +30,8 @@ const OCTETS = 'application/octet-stream';
 /**
  * The HTTP transport. The Obsidian plugin supplies one over requestUrl (no
  * CORS preflight); a host without it registers one with setDefaultTransport
- * (the test suite registers fetch). Only whole,
- * buffered bodies are used: no streaming, no AbortSignal, no cookies.
+ * (the test suite registers fetch). Only whole, buffered bodies are used: no
+ * streaming, no AbortSignal, no cookies.
  */
 export interface HttpRequest {
   method: string;

@@ -501,7 +501,7 @@ func TestChangesPaging(t *testing.T) {
 	}
 }
 
-// Review Focus 4: a full last page reports more=true and the page after it is
+// A full last page reports more=true and the page after it is
 // empty with more=false, for both Changes and Heads.
 func TestPagingAtExactPageBoundary(t *testing.T) {
 	f := newFixture(t)

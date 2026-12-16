@@ -5,12 +5,8 @@ name: Convergence nightly report
 # one already open, with the run link, the seed range and the failing seeds
 # with their error lines.
 #
-# A workflow of its own rather than a job in convergence.yml: a called
-# workflow cannot ask for more than its caller grants, so a job there asking
-# for issues: write would stop ci.yml and release.yml (contents: read) from
-# starting at all. workflow_run fires only for runs of the Convergence
-# workflow itself (schedule and workflow_dispatch), never for ci.yml or
-# release.yml calling it, and the job keeps only the scheduled ones.
+# Kept out of convergence.yml: a called workflow cannot ask for more than its
+# caller grants, so issues: write there would stop ci.yml and release.yml.
 on:
   workflow_run:
     workflows: [Convergence]

@@ -84,8 +84,6 @@ export class ObsidianAdapter implements VaultAdapter {
     return new ObsidianAdapter(vault, fileManager, await probeCaseInsensitive(vault, probeDir));
   }
 
-  // ----- finding things on disk -----
-
   /** On a case-insensitive disk, path spelled as stored (null if it is not there); elsewhere path itself. */
   private async storedCase(path: string): Promise<string | null> {
     if (!this.caseInsensitive) return path;
@@ -196,8 +194,6 @@ export class ObsidianAdapter implements VaultAdapter {
     }
     return target;
   }
-
-  // ----- changing things -----
 
   /**
    * Refuses a path through a folder that the disk opens but its parent
@@ -395,8 +391,6 @@ export class ObsidianAdapter implements VaultAdapter {
     await this.vault.rename(cur.file!, tmp);
     await this.vault.rename(cur.file!, to);
   }
-
-  // ----- events -----
 
   /**
    * Reports the Vault's events as one event per file. Obsidian may or may

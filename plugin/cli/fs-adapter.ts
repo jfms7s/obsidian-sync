@@ -300,8 +300,6 @@ export class FsAdapter implements VaultAdapter {
     if (st && Date.now() - st.mtimeMs > STALE_TEMP_MS) await unlink(this.abs(rel)).catch(() => undefined);
   }
 
-  // ----- changing things -----
-
   private holds(cur: Resolved | null, expect?: Expect): boolean {
     return holdsExpectation(cur && { mtime: Math.floor(cur.stat.mtimeMs), size: cur.stat.size }, expect);
   }
@@ -468,8 +466,6 @@ export class FsAdapter implements VaultAdapter {
     if (target.disk === cur.disk) return true;
     return this.caseInsensitive ? fold(target.disk) === fold(cur.disk) : target.engine === cur.engine;
   }
-
-  // ----- events -----
 
   private emit(ev: AdapterEvent): void {
     for (const l of [...this.listeners]) l(ev);

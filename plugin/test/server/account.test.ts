@@ -1,4 +1,4 @@
-// Account, key and vault services (what plan 3's settings tab calls), against the real server.
+// Account, key and vault services (what the settings tab calls), against the real server.
 import { IDBFactory } from 'fake-indexeddb';
 import { describe, expect, it } from 'vitest';
 import { ApiError, ErrorCode, NetworkError } from '../../src/api/errors';

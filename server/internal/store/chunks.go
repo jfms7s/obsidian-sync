@@ -10,7 +10,7 @@ import (
 type Chunk struct {
 	VaultID string
 	ChunkID []byte
-	BlobKey string // unique per upload, see Task 6 notes
+	BlobKey string // unique per upload
 	Size    int64  // ciphertext bytes
 }
 

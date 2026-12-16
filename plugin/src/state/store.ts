@@ -1,4 +1,4 @@
-// The device's local sync state (spec §4.2), one IndexedDB database per
+// The device's local sync state, one IndexedDB database per
 // synced vault on this device.
 import { SETTINGS_SYNC_OFF, type SettingsSyncPolicy } from '../vault/config-policy';
 import { pushKey } from './failure-keys';
@@ -208,8 +208,6 @@ export class LocalState {
     this.db.close();
   }
 
-  // ---------- key-value ----------
-
   private async kvGet<T>(key: string): Promise<T | undefined> {
     return inTx(this.db, [KV], 'readonly', (t) => req(t.objectStore(KV).get(key)) as Promise<T | undefined>);
   }
@@ -267,8 +265,6 @@ export class LocalState {
 
   async getSetting<T>(key: string, fallback: T): Promise<T> { return (await this.kvGet<T>(`setting:${key}`)) ?? fallback; }
   setSetting(key: string, value: unknown): Promise<void> { return this.kvPut(`setting:${key}`, value); }
-
-  // ---------- files and bases ----------
 
   getFile(fileId: string): Promise<FileRecord | undefined> {
     return inTx(this.db, [FILES], 'readonly', (t) => req(t.objectStore(FILES).get(fileId)) as Promise<FileRecord | undefined>);
@@ -335,8 +331,6 @@ export class LocalState {
     await inTx(this.db, [FILES], 'readwrite', (t) => req(t.objectStore(FILES).put(rec)));
   }
 
-  // ---------- dirty paths ----------
-
   /**
    * Marks path as changed locally. A later rename hint replaces an earlier
    * one. The generation counter lives in the database, in the same
@@ -379,8 +373,6 @@ export class LocalState {
     });
   }
 
-  // ---------- pending commits ----------
-
   getPending(fileId: string): Promise<PendingCommit | undefined> {
     return inTx(this.db, [PENDING], 'readonly', (t) => req(t.objectStore(PENDING).get(fileId)) as Promise<PendingCommit | undefined>);
   }
@@ -396,8 +388,6 @@ export class LocalState {
   async deletePending(fileId: string): Promise<void> {
     await inTx(this.db, [PENDING], 'readwrite', (t) => req(t.objectStore(PENDING).delete(fileId)));
   }
-
-  // ---------- refusals and failures ----------
 
   getRefusal(path: string): Promise<Refusal | undefined> {
     return inTx(this.db, [REFUSED], 'readonly', (t) => req(t.objectStore(REFUSED).get(path)) as Promise<Refusal | undefined>);
@@ -426,8 +416,6 @@ export class LocalState {
   async deleteFailure(key: string): Promise<void> {
     await inTx(this.db, [FAILURES], 'readwrite', (t) => req(t.objectStore(FAILURES).delete(key)));
   }
-
-  // ---------- resets ----------
 
   /**
    * Forgets every synced version while keeping paths: after the server lost

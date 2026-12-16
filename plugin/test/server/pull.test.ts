@@ -1,4 +1,4 @@
-// Pull and the apply table of spec §5.5, against the real server.
+// Pull and the apply table, against the real server.
 import { rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';

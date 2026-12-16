@@ -132,12 +132,8 @@ func listMigrations() ([]migration, error) {
 	return out, nil
 }
 
-// splitStatements splits a migration into single statements. go-libsql, the
-// driver before modernc.org/sqlite, ran only the first statement of a
-// multi-statement Exec and silently ignored the rest; running one statement
-// per Exec keeps migrations independent of a driver's multi-statement
-// support, which a future remote client may lack. A statement ends at a line
-// ending in ';'.
+// splitStatements splits a migration into single statements, one per Exec. A
+// statement ends at a line ending in ';'.
 // Blank lines and lines starting with "--" are dropped. Migrations must
 // therefore put at most one statement per line group, end it with ';' at the
 // end of a line, and avoid ';' inside literals, trailing comments and triggers;

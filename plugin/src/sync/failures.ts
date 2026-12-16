@@ -1,4 +1,4 @@
-// Per-file failures (spec §7.5 retries, applied to one file at a time).
+// Per-file failures (the retry rules, applied to one file at a time).
 //
 // Policy: an error that concerns one file (a local I/O error, a version
 // that fails verification, a chunk the server lost) never stops the rest of

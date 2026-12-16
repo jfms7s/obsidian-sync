@@ -111,7 +111,7 @@ describe('ApiClient', () => {
   });
 
   it('works over a minimal transport like Obsidian requestUrl (lower-case headers, plain objects)', async () => {
-    // What plan 3's adapter returns: status, a header lookup and the body; nothing fetch-specific.
+    // What the plugin's adapter returns: status, a header lookup and the body; nothing fetch-specific.
     const transport: FetchLike = async () => {
       const headers: Record<string, string> = { 'content-type': 'application/octet-stream', 'content-length': '3' };
       return { status: 200, headers: { get: (n: string) => headers[n.toLowerCase()] ?? null }, arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer };

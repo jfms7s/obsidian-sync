@@ -1,4 +1,4 @@
-// History, trash and restore (what plan 3's history view calls), against the real server.
+// History, trash and restore (what the history view calls), against the real server.
 import { describe, expect, it } from 'vitest';
 import { fileHistory, listTrash, NotInTrashError, PathOccupiedError, readVersion, restore, UnsyncedChangesError } from '../../src/services/history';
 import type { VaultKeyring } from '../../src/crypto/vaultkeys';

@@ -1,4 +1,4 @@
-// Applying one remote version to the local vault (spec §5.5).
+// Applying one remote version to the local vault.
 import type { RemoteVersion } from '../api/types';
 import { decryptMeta, fileIdFor, type FileMeta } from '../crypto/objects';
 import { CryptoError } from '../crypto/primitives';
@@ -80,7 +80,7 @@ function checkConsistent(v: RemoteVersion, meta: FileMeta): void {
 }
 
 /**
- * Applies v following the table in spec §5.5. Per-file problems (see
+ * Applies v following the apply table (what to do for each local state and remote change). Per-file problems (see
  * failures.ts) are recorded and skipped (the result is then false); only
  * cycle errors are thrown.
  */
@@ -346,7 +346,7 @@ async function tryApply(
   }
 
   // Case-insensitive file systems: a different file already holds this
-  // name in another case (spec §5.1).
+  // name in another case.
   if (adapter.caseInsensitive && !v.deleted) {
     const st = await adapter.stat(path);
     if (st && st.path !== path) {

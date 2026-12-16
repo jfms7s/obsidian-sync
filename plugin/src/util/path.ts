@@ -1,4 +1,4 @@
-// Vault paths: vault-relative, '/'-separated, NFC (spec §5.1).
+// Vault paths: vault-relative, '/'-separated, NFC.
 
 export class InvalidPathError extends Error {
   /** Why the name is refused, without the path (e.g. '"a:b" contains ":"'). */

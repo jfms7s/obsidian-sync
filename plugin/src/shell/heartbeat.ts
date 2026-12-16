@@ -1,4 +1,4 @@
-// Two clients on one folder take turns (headless client spec, D4): while
+// Two clients on one folder take turns: while
 // the plugin's engine runs, it rewrites a small file in its own data folder
 // (inside the config folder, never synced) every HEARTBEAT_INTERVAL_MS, and
 // obsync-cli, on the same folder, pauses while that file is younger than

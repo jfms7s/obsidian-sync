@@ -29,7 +29,7 @@ import { reconcile } from './reconcile';
 import type { RestartBase } from './settings-files';
 
 const RECONCILE_INTERVAL_MS = 15 * 60_000;
-/** How often the settings files the policy syncs are looked at: Obsidian reports no event for the config folder (spec D5). */
+/** How often the settings files the policy syncs are looked at: Obsidian reports no event for the config folder. */
 export const SETTINGS_POLL_MS = 30_000;
 /** Local changes are synced once they pause this long... */
 const DEBOUNCE_MS = 500;
@@ -95,7 +95,7 @@ export interface EngineOptions {
   maxBytesPerRound?: number;
   /**
    * Fetches the vault's keys again: after STALE_EPOCH, or when a version uses
-   * an epoch this device has no key for (sub-project 3). Without it, such a
+   * an epoch this device has no key for. Without it, such a
    * cycle fails and is retried with backoff.
    */
   refreshKeyring?: () => Promise<VaultKeyring>;

@@ -1,4 +1,4 @@
-// Three-way merge of text files (spec §5.5) on top of node-diff3, which
+// Three-way merge of text files on top of node-diff3, which
 // follows GNU diff3: changes to the same or adjacent lines conflict.
 import { diff3Merge } from 'node-diff3';
 

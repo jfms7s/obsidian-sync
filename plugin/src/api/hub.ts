@@ -1,5 +1,5 @@
 // WebSocket client for the hub (server/internal/hub): Auth first, then
-// Subscribe, Ping every 30 s, reconnect with backoff (spec §5.4, §7.5).
+// Subscribe, Ping every 30 s, reconnect with backoff.
 import { create, fromBinary, toBinary, type MessageInitShape } from '@bufbuild/protobuf';
 import { ClientFrameSchema, ErrorCode, ServerFrameSchema, type Error as ApiErrorFrame, type Notify } from '../gen/obsync/v1/obsync_pb';
 import { backoffDelay, type BackoffPolicy, DEFAULT_BACKOFF } from '../util/backoff';

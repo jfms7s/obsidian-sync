@@ -1,10 +1,4 @@
-// Merging Obsidian's settings files (spec 2026-10-11-settings-layer-design,
-// D6). A line merge of pretty-printed JSON can come out "clean" and not be
-// JSON (two edits around one comma), which would silently break Obsidian's
-// settings, and a conflict copy in the config folder is a file nobody sees.
-// So settings files merge by top-level key: a key changed on one side takes
-// that side's value, a key changed on both sides to different values takes
-// the remote one. The result is always valid JSON.
+// Settings files merge by top-level key, never by line: a line merge can yield invalid JSON.
 
 type JsonObject = Record<string, unknown>;
 

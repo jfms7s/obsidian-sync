@@ -1,4 +1,4 @@
-// Pull (spec §5.4): page through the change log from the cursor and apply
+// Pull: page through the change log from the cursor and apply
 // each file's newest version in the page. Also: noticing a server that was
 // restored from a backup.
 import { CHANGES_PAGE_SIZE, HEADS_PAGE_SIZE } from '../api/limits';

@@ -1,4 +1,4 @@
-// Push (spec §5.3) against the real server.
+// Push against the real server.
 import { describe, expect, it } from 'vitest';
 import { decryptMeta } from '../../src/crypto/objects';
 import { pull } from '../../src/sync/pull';

@@ -1,8 +1,6 @@
 -- 0001_init: core sync schema.
--- No FOREIGN KEY clauses: PRAGMA foreign_keys is per connection and cannot be
--- relied on over remote libSQL, so the store deletes dependent rows itself.
--- One statement per ';'-terminated line group: go-libsql's Exec runs only the
--- first statement of a string, so migrate.go splits this file.
+-- No FOREIGN KEY clauses: the store deletes dependent rows itself.
+-- One statement per ';'-terminated line group: migrate.go splits this file.
 
 CREATE TABLE users (
     id            TEXT PRIMARY KEY,

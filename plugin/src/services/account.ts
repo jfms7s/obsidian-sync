@@ -1,4 +1,4 @@
-// Account and key services for the settings tab (plan 3): login, first-time
+// Account and key services for the settings tab: login, first-time
 // key setup, unlocking a new device, passphrase change, devices.
 import { ApiClient, type FetchLike } from '../api/client';
 import { ApiError, ErrorCode } from '../api/errors';
@@ -23,7 +23,6 @@ export function apiFor(session: Pick<Session, 'serverUrl' | 'token'>, deps: Clie
   return new ApiClient({ baseUrl: session.serverUrl, token: session.token, ...deps });
 }
 
-/** Logs this device in and stores the session. */
 /**
  * Signs this device in. totpCode is the second factor (an authenticator's
  * code or a recovery code) for an account with two-step sign-in; without
@@ -108,7 +107,7 @@ export class PassphraseIsPasswordError extends Error {
   }
 }
 
-/** The strength rule for a new passphrase (owner decision 2026-10-09): at least this many words, or this many characters. */
+/** The strength rule for a new passphrase: at least this many words, or this many characters. */
 export const PASSPHRASE_MIN_WORDS = 4;
 export const PASSPHRASE_MIN_CHARS = 16;
 /** Shorter tokens ("a", "of") do not count as words. */

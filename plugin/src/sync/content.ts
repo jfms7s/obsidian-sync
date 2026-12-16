@@ -12,7 +12,7 @@ import { isVaultIgnoreFile } from '../vault/ignore';
 import { mapConcurrently } from '../util/pool';
 import { FileSyncError } from './failures';
 
-/** Merged as text (spec §5.5); everything else is binary and conflicts as a whole. */
+/** Merged as text; everything else is binary and conflicts as a whole. */
 const TEXT_EXTENSIONS: ReadonlySet<string> = new Set([
   'md', 'markdown', 'txt', 'canvas', 'base', 'json', 'css', 'js', 'mjs', 'ts', 'html', 'htm', 'xml', 'svg',
   'csv', 'tsv', 'yaml', 'yml', 'toml', 'ini', 'tex', 'bib', 'org', 'rst', 'adoc', 'log',

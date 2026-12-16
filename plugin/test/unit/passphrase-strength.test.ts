@@ -1,4 +1,4 @@
-// The passphrase strength rule (owner decision 2026-10-09): at least 4 words or 16 characters.
+// The passphrase strength rule: at least 4 words or 16 characters.
 import { describe, expect, it } from 'vitest';
 import { isStrongPassphrase, WeakPassphraseError } from '../../src/services/account';
 import { describeError } from '../../src/shell/errors';

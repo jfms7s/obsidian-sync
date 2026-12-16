@@ -1,4 +1,4 @@
-// openSyncSession: what plan 3's onload calls to get an engine, or the setup step still missing.
+// openSyncSession: what the plugin's onload calls to get an engine, or the setup step still missing.
 import { IDBFactory } from 'fake-indexeddb';
 import { expect, it } from 'vitest';
 import { apiFor, login, setupKeys } from '../../src/services/account';

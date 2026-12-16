@@ -102,16 +102,7 @@ func Defaults() Config {
 		GCGraceHours:        24,
 		JobsIntervalMinutes: 60,
 		LogLevel:            "info",
-		// A device's own requests: an initial sync of a few thousand small
-		// files is about one chunk upload per file plus batched exists and
-		// commit calls, sent a few at a time. The burst absorbs a vault of
-		// ~1000 files outright, and 100/s is about what a client with a few
-		// requests in flight reaches over a WAN anyway, so a large first
-		// sync is at most paced, while a runaway client is still capped.
-		// Unauthenticated traffic per address: logins and WebSocket
-		// (re)connects are rare, so 1/s with a burst of 10 covers a
-		// household of devices reconnecting together.
-		RateLimit: RateLimit{DeviceRPS: 100, DeviceBurst: 1000, IPRPS: 1, IPBurst: 10},
+		RateLimit:           RateLimit{DeviceRPS: 100, DeviceBurst: 1000, IPRPS: 1, IPBurst: 10},
 	}
 }
 
@@ -416,7 +407,7 @@ func (c Config) checkRateLimits(add addProblem) {
 }
 
 func checkLimit(add addProblem, name string, rps float64, burst int) {
-	// !(rps >= 0) also catches NaN.
+	// Written as a negated range so NaN is rejected too.
 	if !(rps == 0 || (rps >= minRPS && rps <= maxRPS)) {
 		add("rate_limit.%s_rps must be 0 (disabled) or between %g and %g", name, minRPS, float64(maxRPS))
 	}

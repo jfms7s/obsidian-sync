@@ -59,25 +59,10 @@ const maxPasswordBytes = limits.MaxPasswordBytes
 
 // The two login budgets every password attempt spends from (see takeAttempt).
 //
-// The per-address budget, keyed by username and client address, is the tight
-// one: 5 attempts, then one a minute. Guessing from one address stays as slow
-// as it always was, and it locks out only that address.
-//
-// The ceiling, keyed by username alone, bounds guessing spread over many
-// addresses: 50 attempts, then one every 30 seconds (120 an hour, 2,880 a
-// day). Its rate is set against the per-address one. One address sustains 60
-// attempts an hour, half the ceiling's refill, so it can never spend the
-// ceiling alone; two only hold it level; spending it takes at least three
-// addresses guessing at once (about ten to spend it at once). That is the
-// lockout that remains: an attacker with that many addresses can keep a
-// username's owner out, everywhere, for as long as the flood lasts. A
-// smaller ceiling would bound guessing tighter but let fewer addresses
-// lock the owner out; a single address used to be enough.
-//
-// A token refills every 30 s, so a ceiling bucket that one attempt touched is
-// full again (and evictable) in 30 s: a flood of new usernames needs over
-// 300 a second to hold the ceiling's maxTrackedKeys buckets, harder than the
-// 167 a second the per-address limiter needs.
+// The per-address budget (username plus client address) is 5 attempts, then
+// one a minute. The ceiling (username alone) is 50 attempts, then one every
+// 30 seconds. The ceiling's refill must stay above what one address can
+// sustain (60 an hour) so a single address can never spend it alone.
 const (
 	addrBurst     = 5
 	addrRefill    = time.Minute

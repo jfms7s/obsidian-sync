@@ -1,13 +1,13 @@
 import type { ConfigCarveOut } from './config-policy';
 
-// Which paths are not synced (spec §9.1): a fixed default list, the vault's
+// Which paths are not synced: a fixed default list, the vault's
 // own .obsyncignore (synced, so every device shares it) and the user's own
 // globs, stored per device. A path is ignored when any of them matches.
 
 /**
  * Never synced. The vault's configuration folder (Vault.configDir, usually
- * `.obsidian`) is ignored too, under the name the vault gives it: it
- * arrives as a personal layer in sub-project 4. Pass it as IgnoreOptions.configDir.
+ * `.obsidian`) is ignored too, under the name the vault gives it: pass it as
+ * IgnoreOptions.configDir.
  */
 export const DEFAULT_IGNORES: readonly string[] = [
   '.trash/',

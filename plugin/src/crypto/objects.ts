@@ -1,4 +1,4 @@
-// Object encryption (spec §5.1, §5.2, §6.4): file ids, chunk ids, chunks,
+// Object encryption: file ids, chunk ids, chunks,
 // file metadata and vault names.
 import { ed25519 } from '@noble/curves/ed25519.js';
 import { create, fromBinary, toBinary } from '@bufbuild/protobuf';

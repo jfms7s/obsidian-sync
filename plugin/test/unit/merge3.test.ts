@@ -1,4 +1,4 @@
-// The table of diff3 cases from spec §8.
+// The table of diff3 cases.
 import { describe, expect, it } from 'vitest';
 import { detectEol, merge3 } from '../../src/merge/merge3';
 import { decodeText } from '../../src/sync/content';

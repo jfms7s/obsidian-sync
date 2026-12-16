@@ -1,4 +1,4 @@
-// obsync-cli's sync state (spec D3): the plugin's LocalState over an
+// obsync-cli's sync state: the plugin's LocalState over an
 // in-memory IndexedDB (fake-indexeddb), saved as one JSON snapshot after
 // each sync cycle and on exit, and loaded again on start.
 //
@@ -51,8 +51,6 @@ export class StateFileError extends Error {
   }
 }
 
-// ----- JSON with byte arrays -----
-
 const BYTES = '$bytes';
 
 function replacer(this: unknown, key: string, value: unknown): unknown {
@@ -74,8 +72,6 @@ function reviver(_key: string, value: unknown): unknown {
   }
   return value;
 }
-
-// ----- IndexedDB, raw -----
 
 function req<T>(r: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -151,8 +147,6 @@ function parse(file: string, text: string): Snapshot {
   }
   return snap;
 }
-
-// ----- files -----
 
 /** Writes a file whole or not at all: a temporary file, fsync, rename over the target, fsync of the folder. */
 export async function writeFileAtomic(path: string, data: string): Promise<void> {

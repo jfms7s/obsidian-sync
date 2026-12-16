@@ -110,8 +110,6 @@ func epochSubkey(label string, vaultID string, epoch uint32, epochKey []byte) []
 	return hkdf32(epochKey, idBytes(vaultID), cat([]byte(label), u32be(epoch)))
 }
 
-// ---------- vector files ----------
-
 type epochKeyCase struct {
 	VaultID      string `json:"vault_id"`
 	Epoch        uint32 `json:"epoch"`

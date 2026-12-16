@@ -1,4 +1,4 @@
-// What the engine tells the UI (plan 3: status bar and notices).
+// What the engine tells the UI (status bar and notices).
 
 export type SyncStatus = 'synced' | 'syncing' | 'offline' | 'error' | 'stopped';
 

@@ -1,4 +1,4 @@
-// Push (spec §5.3): turn dirty paths into commits, upload missing chunks,
+// Push: turn dirty paths into commits, upload missing chunks,
 // commit in batches, and handle each result.
 import { toBinary, create } from '@bufbuild/protobuf';
 import { ApiError, ErrorCode } from '../api/errors';

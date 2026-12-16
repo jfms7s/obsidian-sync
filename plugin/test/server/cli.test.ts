@@ -1,4 +1,4 @@
-// obsync-cli end to end (spec test plan, "Server test"): the bundled CLI,
+// obsync-cli end to end: the bundled CLI,
 // run by Node as a user would, logs in, unlocks, chooses the vault and
 // syncs a real folder with the test server, next to an engine device.
 import { spawn, type ChildProcess } from 'node:child_process';

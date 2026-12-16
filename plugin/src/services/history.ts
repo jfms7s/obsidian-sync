@@ -1,4 +1,4 @@
-// History and trash for the history view (plan 3).
+// History and trash for the history view.
 import type { ApiClient } from '../api/client';
 import type { RemoteVersion } from '../api/types';
 import { decryptMeta, fileIdFor, type FileMeta } from '../crypto/objects';

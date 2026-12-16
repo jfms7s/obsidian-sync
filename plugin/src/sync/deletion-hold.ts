@@ -1,5 +1,5 @@
-// A large local deletion is held on this device until the user answers
-// (owner decision 2026-10-09). A wiped or unmounted folder, `git clean`, a
+// A large local deletion is held on this device until the user answers.
+// A wiped or unmounted folder, `git clean`, a
 // wrong checkout or a script bug would otherwise delete the files on every
 // device. The hold is stored, so it survives a reload, and reconcile does
 // not queue held files again.

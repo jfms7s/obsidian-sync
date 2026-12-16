@@ -1,5 +1,4 @@
-// Settings files from other devices (spec 2026-10-11-settings-layer-design
-// D4, D6): merged by key with the remote side winning, never into conflict
+// Settings files from other devices (the settings layer): merged by key with the remote side winning, never into conflict
 // copies; a stale rewrite by Obsidian after a remote version arrived pushes
 // only what changed here; one restart notice per cycle.
 import { describe, expect, it } from 'vitest';

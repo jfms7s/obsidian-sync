@@ -24,15 +24,11 @@ ENV GOTOOLCHAIN=local \
     GOARCH=${TARGETARCH}
 
 WORKDIR /src
-# Dependencies first, so editing source does not re-download them.
 COPY server/go.mod server/go.sum ./
 RUN go mod download && go mod verify
 COPY server/ ./
 
-# The Go build cache is a cache mount, so a local rebuild after a source edit
-# only recompiles what changed. The module download above stays a plain layer,
-# so CI's layer cache (type=gha) keeps it between runs; a cache mount is not
-# kept there.
+# The module download above stays a plain layer: CI's gha layer cache does not keep cache mounts.
 RUN --mount=type=cache,target=/root/.cache/go-build \
     go build -trimpath \
         -ldflags "-s -w -X main.version=${VERSION}" \

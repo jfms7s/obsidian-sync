@@ -1,5 +1,5 @@
-// Starting sync for the vault this device has chosen: everything plan 3's
-// plugin onload needs in one call.
+// Starting sync for the vault this device has chosen: everything the
+// plugin's onload needs in one call.
 import type { ApiClient } from '../api/client';
 import { defaultWebSocketFactory, type WebSocketFactory } from '../api/hub';
 import type { VaultKeyring } from '../crypto/vaultkeys';

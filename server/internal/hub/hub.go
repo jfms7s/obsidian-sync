@@ -56,8 +56,8 @@ type Options struct {
 	// this a client pinging in a loop would load the store.
 	MembershipRecheckInterval time.Duration
 	// TokenRecheckInterval is the least time between two checks of the
-	// socket's device token (default 5s). Every frame used to run one, a
-	// database query, and Pings are not rate limited. A revoked device is
+	// socket's device token (default 5s). Each check is a database
+	// query and Pings are not rate limited. A revoked device is
 	// therefore cut off at its first frame after this interval (or by the
 	// idle timeout if it stops sending), or at its next HTTP request.
 	TokenRecheckInterval time.Duration
@@ -151,7 +151,6 @@ func (c *conn) run() error {
 	return err
 }
 
-// serveFrame reads, revalidates and handles one frame.
 func (c *conn) serveFrame() error {
 	var f obsyncv1.ClientFrame
 	if err := c.readIdle(&f); err != nil {
@@ -239,7 +238,6 @@ func (c *conn) read(ctx context.Context, f *obsyncv1.ClientFrame) error {
 	return nil
 }
 
-// subscribe replaces the connection's subscriptions with vaultIDs.
 func (c *conn) subscribe(vaultIDs []string) {
 	c.unsubscribeAll()
 	if len(vaultIDs) > maxSubscriptions {

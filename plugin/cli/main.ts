@@ -1,4 +1,4 @@
-// obsync-cli: the plugin's sync engine without Obsidian (spec 2026-10-11).
+// obsync-cli: the plugin's sync engine without Obsidian.
 // One more device on the account: log in, unlock the encryption keys,
 // choose a vault, then sync a folder once or as a daemon.
 import { rm } from 'node:fs/promises';
@@ -281,8 +281,6 @@ async function needKeys(ps: PersistentState) {
   if (!keys) throw new CliError('the encryption keys are locked: run obsync-cli unlock', EXIT_NEEDS_SETUP);
   return { session, keys };
 }
-
-// ----- commands -----
 
 async function login(ps: PersistentState, values: Values, io: Io, log: Logger): Promise<number> {
   const existing = await ps.state.getSession();

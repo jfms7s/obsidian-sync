@@ -1,4 +1,4 @@
-// The convergence suite (spec §8): N simulated devices run the real engine
+// The convergence suite: N simulated devices run the real engine
 // against the real server, doing random operations from a seed, then must
 // end with byte-identical vaults and no lost edit.
 //

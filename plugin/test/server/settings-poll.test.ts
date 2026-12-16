@@ -1,5 +1,5 @@
 // Obsidian reports no event for its config folder, so the engine looks at
-// the settings files the policy syncs every 30 seconds (spec D5).
+// the settings files the policy syncs every 30 seconds.
 import { describe, expect, it, vi } from 'vitest';
 import { SETTINGS_POLL_MS } from '../../src/sync/engine';
 import type { ManualClock } from '../../src/util/clock';

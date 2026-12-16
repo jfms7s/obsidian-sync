@@ -1,5 +1,5 @@
 // The user's long-term keypairs and the key bundle that stores them on the
-// server, wrapped under the passphrase and under the recovery key (spec §6.2).
+// server, wrapped under the passphrase and under the recovery key.
 import { ed25519, x25519 } from '@noble/curves/ed25519.js';
 import { argon2idAsync } from '@noble/hashes/argon2.js';
 import { entropyToMnemonic, mnemonicToEntropy } from '@scure/bip39';

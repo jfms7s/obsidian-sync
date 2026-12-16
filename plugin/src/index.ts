@@ -1,4 +1,4 @@
-// The plugin engine's public surface, used by the Obsidian integration (plan 3).
+// The plugin engine's public surface, used by the Obsidian integration.
 export { ApiClient, setDefaultTransport, type FetchLike, type HttpRequest, type HttpResponse } from './api/client';
 export { ApiError, ErrorCode, NetworkError, TruncatedBodyError, errorCodeName, isAuthFailure, isTemporary } from './api/errors';
 export { defaultWebSocketFactory, type WebSocketFactory, type WebSocketLike } from './api/hub';

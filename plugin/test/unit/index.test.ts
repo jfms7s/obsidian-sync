@@ -1,4 +1,4 @@
-// The surface plan 3 builds on.
+// The public surface the Obsidian plugin builds on.
 import { expect, it } from 'vitest';
 import * as engine from '../../src/index';
 

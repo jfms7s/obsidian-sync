@@ -1,5 +1,4 @@
-// Real time: autonomous engines with WebSockets, real timers (spec §1.2:
-// edits appear on other online devices within a few seconds).
+// Real time: autonomous engines with WebSockets, real timers (edits appear on other online devices within a few seconds).
 import { expect, it } from 'vitest';
 import { systemClock } from '../../src/util/clock';
 import { makeClient, type SimClient } from '../helpers/client';

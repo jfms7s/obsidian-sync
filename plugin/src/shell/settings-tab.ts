@@ -189,8 +189,6 @@ export class ObsyncSettingTab extends PluginSettingTab {
     });
   }
 
-  // ----- setup steps -----
-
   private renderLogin(): void {
     const f = this.form;
     this.heading('Sign in');

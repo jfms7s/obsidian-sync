@@ -1,4 +1,4 @@
-// Reconcile (spec §5.6): compare the server's heads and the local file
+// Reconcile: compare the server's heads and the local file
 // system with local state, and queue whatever events missed.
 import type { RemoteHead } from '../api/types';
 import { fileIdFor } from '../crypto/objects';
