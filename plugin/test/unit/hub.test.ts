@@ -140,10 +140,10 @@ describe('HubClient', () => {
     expect(sockets[0]!.closed).toBe(false);
   });
 
-  it('reports a lost vault from a 0.1.x server, which sends NOT_FOUND', () => {
+  it('does not take a plain NOT_FOUND for a lost vault', () => {
     const { sockets, calls, hub } = setup();
     authenticate(hub, sockets);
     sockets[0]!.serverSends({ case: 'error', value: { code: ErrorCode.NOT_FOUND, message: 'vault not found' } });
-    expect(calls).toEqual(['connected', 'vault lost']);
+    expect(calls).toEqual(['connected']);
   });
 });

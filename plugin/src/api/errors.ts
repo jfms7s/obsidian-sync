@@ -37,13 +37,7 @@ export class TruncatedBodyError extends NetworkError {
  * (VAULT_NOT_FOUND). A missing chunk or an unknown route stays NOT_FOUND.
  */
 export function isVaultNotFound(err: unknown): boolean {
-  if (!(err instanceof ApiError)) return false;
-  if (err.code === ErrorCode.VAULT_NOT_FOUND) return true;
-  // 0.1.x servers answer a lost vault with NOT_FOUND "vault not found"
-  // (and a missing chunk with NOT_FOUND "chunk not found"). Remove this
-  // fallback once those servers are no longer supported, after the next
-  // minor release.
-  return err.code === ErrorCode.NOT_FOUND && /\bvault not found\b/i.test(err.message);
+  return err instanceof ApiError && err.code === ErrorCode.VAULT_NOT_FOUND;
 }
 
 /** Errors worth retrying later without anyone acting. */

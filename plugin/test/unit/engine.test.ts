@@ -144,13 +144,6 @@ describe('a lost vault', () => {
     expect(engine.status).toBe('error');
   });
 
-  it('stops for good on a 0.1.x server\'s NOT_FOUND "vault not found"', async () => {
-    const { engine, events, tick } = await setup([new ApiError(ErrorCode.NOT_FOUND, 'vault not found', 404)]);
-    await engine.start();
-    await tick(0);
-    expect(events).toContainEqual(lost);
-  });
-
   it('retries a NOT_FOUND that is not about the vault', async () => {
     const { engine, events, calls, tick } = await setup([new ApiError(ErrorCode.NOT_FOUND, 'no such endpoint', 404), empty]);
     await engine.start();
@@ -163,7 +156,6 @@ describe('a lost vault', () => {
 
   for (const [name, keysError, halts] of [
     ['VAULT_NOT_FOUND', new ApiError(ErrorCode.VAULT_NOT_FOUND, 'vault not found', 404), true],
-    ['a 0.1.x server\'s NOT_FOUND "vault not found"', new ApiError(ErrorCode.NOT_FOUND, 'vault not found', 404), true],
     ['another NOT_FOUND', new ApiError(ErrorCode.NOT_FOUND, 'no such endpoint', 404), false],
   ] as const) {
     it(`after the hub reports a lost vault, ${halts ? 'stops' : 'keeps syncing'} when the keys answer ${name}`, async () => {
