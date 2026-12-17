@@ -75,11 +75,15 @@ func (pipeAddr) Network() string { return "pipe" }
 func (pipeAddr) String() string  { return "pipe" }
 
 // fakeAuth accepts one token until the device is revoked.
-type fakeAuth struct{ revoked atomic.Bool }
+type fakeAuth struct {
+	revoked atomic.Bool
+	lookups atomic.Int32
+}
 
 const fakeToken = "token"
 
 func (a *fakeAuth) Authenticate(_ context.Context, token string) (auth.Session, error) {
+	a.lookups.Add(1)
 	if token != fakeToken {
 		return auth.Session{}, auth.ErrUnauthorized
 	}
@@ -93,9 +97,11 @@ func (a *fakeAuth) Authenticate(_ context.Context, token string) (auth.Session, 
 type fakeVaults struct {
 	mu      sync.Mutex
 	revoked map[string]bool
+	calls   atomic.Int32
 }
 
 func (v *fakeVaults) Authorize(_ context.Context, _, vaultID string, _ vaultsvc.Action) (store.Vault, error) {
+	v.calls.Add(1)
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if v.revoked[vaultID] {
@@ -113,6 +119,7 @@ func (v *fakeVaults) revoke(vaultID string) {
 type bubble struct {
 	auth   *fakeAuth
 	vaults *fakeVaults
+	bus    *bus.Memory
 	conn   *websocket.Conn
 }
 
@@ -120,8 +127,8 @@ type bubble struct {
 // authenticated socket, and shuts everything down when f returns.
 func inBubble(t *testing.T, opts hub.Options, f func(t *testing.T, b *bubble)) {
 	synctest.Test(t, func(t *testing.T) {
-		b := &bubble{auth: &fakeAuth{}, vaults: &fakeVaults{revoked: map[string]bool{}}}
-		h := hub.New(b.auth, b.vaults, bus.NewMemory(), slog.New(slog.NewTextHandler(io.Discard, nil)), opts)
+		b := &bubble{auth: &fakeAuth{}, vaults: &fakeVaults{revoked: map[string]bool{}}, bus: bus.NewMemory()}
+		h := hub.New(b.auth, b.vaults, b.bus, slog.New(slog.NewTextHandler(io.Discard, nil)), opts)
 		l := newPipeListener()
 		srv := &http.Server{Handler: h, ReadHeaderTimeout: time.Minute}
 		served := make(chan struct{})
@@ -217,5 +224,122 @@ func TestMembershipRecheckedAtExactlyTheInterval(t *testing.T) {
 		if f := recv(t, b.conn); f.GetPong().GetNonce() != 3 {
 			t.Fatalf("frame = %v, want pong 3", f)
 		}
+	})
+}
+
+// The tests below check "within the interval" and "after the interval"
+// behaviour; in the bubble the fake clock only moves on time.Sleep, so a slow
+// machine cannot push a frame past an interval by accident.
+
+func TestIdleSocketIsClosed(t *testing.T) {
+	inBubble(t, hub.Options{IdleTimeout: 300 * time.Millisecond}, func(t *testing.T, b *bubble) {
+		expectClosed(t, b.conn)
+	})
+}
+
+func TestPingingSocketStaysOpen(t *testing.T) {
+	inBubble(t, hub.Options{IdleTimeout: 300 * time.Millisecond}, func(t *testing.T, b *bubble) {
+		for i := uint64(1); i <= 10; i++ {
+			time.Sleep(100 * time.Millisecond)
+			expectPongNext(t, b.conn, i)
+		}
+	})
+}
+
+// A revoked device that never pings must not keep receiving notifications:
+// the idle timeout closes the socket.
+func TestRevokedSilentSocketStopsGettingNotifies(t *testing.T) {
+	inBubble(t, hub.Options{IdleTimeout: 300 * time.Millisecond}, func(t *testing.T, b *bubble) {
+		vault := ids.New()
+		send(t, b.conn, subscribeFrame(vault))
+		expectNotifySeq(t, b.conn, 0, "initial notify")
+		b.auth.revoked.Store(true)
+		time.Sleep(500 * time.Millisecond)
+		if err := b.bus.Publish(ctx, bus.Notify{VaultID: vault, Seq: 5}); err != nil {
+			t.Fatal(err)
+		}
+		expectClosed(t, b.conn)
+	})
+}
+
+// A Subscribe sent sooner than MinSubscribeInterval after the previous one is
+// answered with RATE_LIMITED and the socket is closed; one sent after the
+// interval is accepted.
+func TestSubscribeIsRateLimited(t *testing.T) {
+	inBubble(t, hub.Options{MinSubscribeInterval: 300 * time.Millisecond}, func(t *testing.T, b *bubble) {
+		vault := ids.New()
+		send(t, b.conn, subscribeFrame(vault))
+		expectNotifySeq(t, b.conn, 0, "initial notify")
+		time.Sleep(350 * time.Millisecond)
+		send(t, b.conn, subscribeFrame(vault))
+		expectNotifySeq(t, b.conn, 0, "paced re-subscribe notify")
+		send(t, b.conn, subscribeFrame(vault))
+		if f := recv(t, b.conn); f.GetError().GetCode() != apperr.RateLimited {
+			t.Fatalf("frame = %v, want RATE_LIMITED", f)
+		}
+		expectClosed(t, b.conn)
+	})
+}
+
+// With no MinSubscribeInterval set, the default (1s) applies.
+func TestSubscribeRateLimitDefault(t *testing.T) {
+	inBubble(t, hub.Options{}, func(t *testing.T, b *bubble) {
+		vault := ids.New()
+		send(t, b.conn, subscribeFrame(vault))
+		recv(t, b.conn)
+		send(t, b.conn, subscribeFrame(vault))
+		if f := recv(t, b.conn); f.GetError().GetCode() != apperr.RateLimited {
+			t.Fatalf("frame = %v, want RATE_LIMITED", f)
+		}
+		expectClosed(t, b.conn)
+	})
+}
+
+// Pings are not rate limited, so the membership recheck they trigger runs at
+// most once per MembershipRecheckInterval per socket.
+func TestMembershipRecheckIsThrottled(t *testing.T) {
+	opts := hub.Options{MinSubscribeInterval: time.Nanosecond, MembershipRecheckInterval: 300 * time.Millisecond, IdleTimeout: time.Hour}
+	inBubble(t, opts, func(t *testing.T, b *bubble) {
+		vault := ids.New()
+		send(t, b.conn, subscribeFrame(vault))
+		expectNotifySeq(t, b.conn, 0, "initial notify")
+		expectPongNext(t, b.conn, 1) // first ping rechecks
+		base := b.vaults.calls.Load()
+		for i := uint64(2); i < 12; i++ {
+			expectPongNext(t, b.conn, i)
+		}
+		if n := b.vaults.calls.Load(); n != base {
+			t.Fatalf("%d membership queries from pings within the interval, want 0", n-base)
+		}
+		time.Sleep(350 * time.Millisecond)
+		expectPongNext(t, b.conn, 99)
+		if n := b.vaults.calls.Load(); n != base+1 {
+			t.Fatalf("%d membership queries after the interval, want 1", n-base)
+		}
+	})
+}
+
+// Every frame used to run a token lookup, and Pings are not rate limited, so
+// a device pinging in a loop loaded the store. The token is now rechecked at
+// most once per TokenRecheckInterval per socket, and a revoked device is
+// still cut off once the interval has passed.
+func TestTokenRecheckIsThrottled(t *testing.T) {
+	opts := hub.Options{MinSubscribeInterval: time.Nanosecond, MembershipRecheckInterval: time.Hour,
+		TokenRecheckInterval: time.Second, IdleTimeout: time.Hour}
+	inBubble(t, opts, func(t *testing.T, b *bubble) {
+		base := b.auth.lookups.Load() // the Auth frame
+		for i := uint64(1); i <= 100; i++ {
+			expectPongNext(t, b.conn, i)
+		}
+		if n := b.auth.lookups.Load() - base; n > 1 {
+			t.Fatalf("%d token lookups for 100 pings within the interval, want at most 1", n)
+		}
+		b.auth.revoked.Store(true)
+		time.Sleep(1100 * time.Millisecond)
+		send(t, b.conn, pingFrame(200))
+		if f := recv(t, b.conn); f.GetError().GetCode() != apperr.DeviceRevoked {
+			t.Fatalf("frame = %v, want DEVICE_REVOKED after the interval", f)
+		}
+		expectClosed(t, b.conn)
 	})
 }

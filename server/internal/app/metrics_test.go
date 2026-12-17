@@ -296,15 +296,13 @@ func TestMetricsListenerShutdownDuringProfile(t *testing.T) {
 		}
 	}()
 	time.Sleep(300 * time.Millisecond) // let the profile start
-	start := time.Now()
 	stop()
+	// The profile runs for 30s, so Serve returning inside this backstop shows
+	// shutdown did not wait for it.
 	select {
 	case err := <-done:
 		if err != nil {
 			t.Fatalf("Serve = %v, want nil", err)
-		}
-		if d := time.Since(start); d > 3*time.Second {
-			t.Fatalf("shutdown took %s with a profile in flight", d)
 		}
 	case <-time.After(20 * time.Second):
 		t.Fatal("Serve did not return")

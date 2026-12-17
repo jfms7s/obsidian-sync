@@ -317,34 +317,6 @@ func TestResubscribeReplacesExistingSubscription(t *testing.T) {
 	expectPongNext(t, c, 2)
 }
 
-func TestIdleSocketIsClosed(t *testing.T) {
-	e := newEnvOpts(t, hub.Options{IdleTimeout: 300 * time.Millisecond})
-	c := e.authed()
-	expectClosed(t, c)
-}
-
-func TestPingingSocketStaysOpen(t *testing.T) {
-	e := newEnvOpts(t, hub.Options{IdleTimeout: 300 * time.Millisecond})
-	c := e.authed()
-	for i := uint64(1); i <= 10; i++ {
-		time.Sleep(100 * time.Millisecond)
-		expectPongNext(t, c, i)
-	}
-}
-
-// A revoked device that never pings must not keep receiving notifications:
-// the idle timeout closes the socket.
-func TestRevokedSilentSocketStopsGettingNotifies(t *testing.T) {
-	e := newEnvOpts(t, hub.Options{IdleTimeout: 300 * time.Millisecond})
-	c := e.authed()
-	send(t, c, subscribeFrame(e.vault.ID))
-	expectNotifySeq(t, c, 0, "initial notify")
-	e.revokeDevice()
-	time.Sleep(500 * time.Millisecond)
-	e.publish(e.vault.ID, 5)
-	expectClosed(t, c)
-}
-
 func TestNotifiesAreMonotonic(t *testing.T) {
 	e := newEnv(t)
 	c := e.authed()
@@ -428,83 +400,6 @@ func TestPingDropsSubscriptionsToVaultsNoLongerAccessible(t *testing.T) {
 		t.Fatalf("notify = %v, want only the still-accessible vault", n)
 	}
 	expectPongNext(t, c, 2)
-}
-
-// A Subscribe sent sooner than MinSubscribeInterval after the previous one is
-// answered with RATE_LIMITED and the socket is closed; one sent after the
-// interval is accepted.
-func TestSubscribeIsRateLimited(t *testing.T) {
-	e := newEnvOpts(t, hub.Options{MinSubscribeInterval: 300 * time.Millisecond})
-	c := e.authed()
-	send(t, c, subscribeFrame(e.vault.ID))
-	expectNotifySeq(t, c, 0, "initial notify")
-	time.Sleep(350 * time.Millisecond)
-	send(t, c, subscribeFrame(e.vault.ID))
-	expectNotifySeq(t, c, 0, "paced re-subscribe notify")
-	send(t, c, subscribeFrame(e.vault.ID))
-	if f := recv(t, c); f.GetError().GetCode() != apperr.RateLimited {
-		t.Fatalf("frame = %v, want RATE_LIMITED", f)
-	}
-	expectClosed(t, c)
-}
-
-// With no MinSubscribeInterval set, the default (1s) applies.
-func TestSubscribeRateLimitDefault(t *testing.T) {
-	e := newEnvOpts(t, hub.Options{})
-	c := e.authed()
-	send(t, c, subscribeFrame(e.vault.ID))
-	recv(t, c)
-	send(t, c, subscribeFrame(e.vault.ID))
-	if f := recv(t, c); f.GetError().GetCode() != apperr.RateLimited {
-		t.Fatalf("frame = %v, want RATE_LIMITED", f)
-	}
-	expectClosed(t, c)
-}
-
-// Pings are not rate limited, so the membership recheck they trigger runs at
-// most once per MembershipRecheckInterval per socket.
-func TestMembershipRecheckIsThrottled(t *testing.T) {
-	e := newEnvOpts(t, hub.Options{MinSubscribeInterval: time.Nanosecond, MembershipRecheckInterval: 300 * time.Millisecond})
-	c := e.authed()
-	send(t, c, subscribeFrame(e.vault.ID))
-	expectNotifySeq(t, c, 0, "initial notify")
-	expectPongNext(t, c, 1) // first ping rechecks
-	base := e.vaults.callCount()
-	for i := uint64(2); i < 12; i++ {
-		expectPongNext(t, c, i)
-	}
-	if n := e.vaults.callCount(); n != base {
-		t.Fatalf("%d membership queries from pings within the interval, want 0", n-base)
-	}
-	time.Sleep(350 * time.Millisecond)
-	expectPongNext(t, c, 99)
-	if n := e.vaults.callCount(); n != base+1 {
-		t.Fatalf("%d membership queries after the interval, want 1", n-base)
-	}
-}
-
-// Every frame used to run a token lookup, and Pings are not rate limited, so
-// a device pinging in a loop loaded the store. The token is now rechecked at
-// most once per TokenRecheckInterval per socket, and a revoked device is
-// still cut off once the interval has passed.
-func TestTokenRecheckIsThrottled(t *testing.T) {
-	e := newEnvOpts(t, hub.Options{MinSubscribeInterval: time.Nanosecond, MembershipRecheckInterval: time.Hour,
-		TokenRecheckInterval: time.Second})
-	c := e.authed()
-	base := e.lookups.n.Load() // the Auth frame
-	for i := uint64(1); i <= 100; i++ {
-		expectPongNext(t, c, i)
-	}
-	if n := e.lookups.n.Load() - base; n > 1 {
-		t.Fatalf("%d token lookups for 100 pings within the interval, want at most 1", n)
-	}
-	e.revokeDevice()
-	time.Sleep(1100 * time.Millisecond)
-	send(t, c, pingFrame(200))
-	if f := recv(t, c); f.GetError().GetCode() != apperr.DeviceRevoked {
-		t.Fatalf("frame = %v, want DEVICE_REVOKED after the interval", f)
-	}
-	expectClosed(t, c)
 }
 
 // A Subscribe may name up to 100 vaults; one more is refused as a whole.

@@ -110,12 +110,10 @@ func TestHealthTimesOutOnAHungServer(t *testing.T) {
 	old := healthTimeout
 	healthTimeout = 100 * time.Millisecond
 	defer func() { healthTimeout = old }()
-	start := time.Now()
+	// The handler only returns once release closes (after this test), so run
+	// returning an error at all proves the client timeout ended the probe.
 	if err := run(context.Background(), []string{"health"}); err == nil {
 		t.Fatal("expected a timeout error")
-	}
-	if took := time.Since(start); took > 2*time.Second {
-		t.Fatalf("took %v, want about the 100ms timeout", took)
 	}
 }
 

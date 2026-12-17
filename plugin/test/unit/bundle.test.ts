@@ -51,8 +51,7 @@ describe('the plugin bundle', () => {
     expect(plugin.settingTabs).toHaveLength(1);
     expect(plugin.ribbon.map((r) => r.title)).toEqual(['Obsync: sync now']);
     // Not signed in: the status bar says so once the layout is ready and the start has been refused.
-    await new Promise((r) => setTimeout(r, 50));
-    expect(plugin.statusItems[0]!.text).toBe('Obsync: not set up');
+    await vi.waitFor(() => expect(plugin.statusItems[0]!.text).toBe('Obsync: not set up'));
     // File history needs a running sync and an open file.
     expect(plugin.commands[1]!.checkCallback!(true)).toBe(false);
     plugin.onunload();

@@ -37,6 +37,7 @@ interface Screen {
   field(name: string): TextComponent;
   button(text: string): ButtonComponent;
   press(text: string): Promise<void>;
+  rendered(): Promise<void>;
   type(name: string, value: string): void;
   text(): string;
 }
@@ -52,10 +53,26 @@ async function screen(deviceName: string, opts: { clock?: Clock } = {}): Promise
   });
   const tab = new ObsyncSettingTab(app as unknown as RealApp, new Plugin(app) as never, shell, state, net.fetch, opts.clock);
   const el = () => (tab as unknown as { containerEl: FakeEl }).containerEl;
+  // Handlers do their work and re-render with `void`: track both so a test can wait for them to finish.
+  const pending = new Set<Promise<unknown>>();
+  const track = <T>(p: Promise<T>): Promise<T> => {
+    const q = p.then(() => undefined, () => undefined).finally(() => pending.delete(q));
+    pending.add(q);
+    return p;
+  };
+  const inner = tab as unknown as { render(): Promise<void>; run(fn: () => Promise<void>): void };
+  const realRender = inner.render.bind(tab);
+  inner.render = () => track(realRender());
+  const realRun = inner.run.bind(tab);
+  inner.run = (fn) => realRun(() => track(fn()));
+  const rendered = async () => {
+    await new Promise((r) => setTimeout(r, 0));
+    while (pending.size > 0) await Promise.allSettled([...pending]);
+  };
   const all = (): Setting[] => el().settings;
   const s: Screen = {
-    tab, shell, state, adapter, net, el,
-    render: () => (tab as unknown as { render(): Promise<void> }).render(),
+    tab, shell, state, adapter, net, el, rendered,
+    render: () => inner.render(),
     setting: (name) => {
       const found = all().find((x) => x.name === name);
       if (!found) throw new Error(`no setting "${name}" on screen:\n${s.text()}`);
@@ -70,7 +87,7 @@ async function screen(deviceName: string, opts: { clock?: Clock } = {}): Promise
     press: async (text) => {
       await s.button(text).click();
       // Pressing a button re-renders the screen without awaiting it from the click handler's caller: wait for that.
-      await new Promise((r) => setTimeout(r, 50));
+      await rendered();
     },
     type: (name, value) => s.field(name).type(value),
     text: () => el().allText(),
@@ -311,7 +328,7 @@ describe('the settings tab', () => {
     const confirm = Modal.opened.at(-1)!;
     expect(confirm.contentEl.allText()).toMatch(/Delete these 60 files on all your devices/);
     await clickModalButton(confirm, 'Delete on all devices');
-    await new Promise((r) => setTimeout(r, 100));
+    await vi.waitFor(async () => expect(await s.shell.heldDeletions()).toEqual([]));
     await s.shell.engine!.runCycle();
     expect(await s.shell.heldDeletions()).toEqual([]);
     expect(await s.state.dirtyEntries()).toEqual([]);
@@ -373,8 +390,7 @@ describe('the settings tab', () => {
     await s.press('Save');
     const again = Modal.opened.at(-1)!;
     await clickModalButton(again, 'Remove from server');
-    await new Promise((r) => setTimeout(r, 100));
-    expect(Notice.shown.some((n) => n.message.includes('removing 1 synced file from the server'))).toBe(true);
+    await vi.waitFor(() => expect(Notice.shown.some((n) => n.message.includes('removing 1 synced file from the server'))).toBe(true));
     await s.shell.engine!.runCycle();
     expect(await live()).toBe(1);
     expect(s.adapter.snapshot().has('.venv/lib/a.py')).toBe(true);
@@ -391,17 +407,15 @@ describe('the settings tab', () => {
 
     await s.press('Show deleted files');
     const trash = Modal.opened.at(-1)!;
-    await new Promise((r) => setTimeout(r, 100));
     const buttons = () => trash.contentEl.settings.flatMap((x) => x.buttons);
-    expect(trash.contentEl.allText()).toMatch(/3 files deleted on \S/);
+    await vi.waitFor(() => expect(trash.contentEl.allText()).toMatch(/3 files deleted on \S/));
     await buttons().find((b) => b.text === 'Restore all 3')!.click();
     const confirm = Modal.opened.at(-1)!;
     expect(confirm.contentEl.allText()).toMatch(/Restore the 3 files deleted on \S/);
     await clickModalButton(confirm, 'Restore 3 files');
-    await new Promise((r) => setTimeout(r, 200));
+    await vi.waitFor(() => expect(trash.contentEl.allText()).toMatch(/No deleted files can be restored/));
     expect([...s.adapter.snapshot().keys()].sort()).toEqual(['a.md', 'b.md', 'c.md']);
     expect(Notice.shown.some((n) => n.message.includes('restored 3 of 3 files.'))).toBe(true);
-    expect(trash.contentEl.allText()).toMatch(/No deleted files can be restored/);
     await s.shell.engine!.runCycle();
     await s.shell.stop();
   }, 120_000);
@@ -420,7 +434,7 @@ describe('the settings tab', () => {
     const toggle = (name: string) => s.setting(name).toggles[0]!;
     const flip = async (name: string) => {
       await toggle(name).flip();
-      await new Promise((r) => setTimeout(r, 100));
+      await s.rendered();
     };
     expect(s.text()).toMatch(/same config folder name \(\.obsidian\)/);
     expect(toggle('Sync Obsidian settings with my other devices').value).toBe(false);
