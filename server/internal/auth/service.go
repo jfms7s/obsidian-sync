@@ -226,7 +226,10 @@ func (s *Service) takeAttempt(ctx context.Context, username string) (string, err
 // by the device's budget. Without such a session it is takeAttempt.
 //
 // The per-address token is given back when the device's budget refuses, as
-// takeAttempt does for the ceiling. A device the per-device table cannot
+// takeAttempt does for the ceiling. Someone holding a stolen copy of a
+// device token can keep that device's budget spent, which stops the owner's
+// re-checks on that device until they stop; revoking the device ends it, and
+// the owner can still sign in from a known address. A device the per-device table cannot
 // take on (full of restricting buckets, see ratelimit.Limiter) falls back to
 // the ceiling, so filling that table with many devices of one's own account
 // leaves others no worse off than before device budgets existed.
@@ -255,8 +258,10 @@ func (s *Service) takeRecheck(ctx context.Context, user store.User) (string, err
 
 // succeeded is a check by user that passed in full. It gives back the
 // per-address attempts of key and, for a re-check sent with user's device
-// session, the device's: like the per-address budget, a device's is scoped
-// to one client, so only that client's own success restores it.
+// session, that device's budget, from whatever address the success came
+// from. So if a copy of a device token is stolen, the owner's next success
+// on that device gives the thief a fresh 10 guesses; the thief still never
+// gets more than that between two of the owner's successes.
 func (s *Service) succeeded(ctx context.Context, key string, user store.User) {
 	s.limiter.Reset(key)
 	if sess, ok := sessionFrom(ctx); ok && sess.UserID == user.ID && sess.DeviceID != "" {

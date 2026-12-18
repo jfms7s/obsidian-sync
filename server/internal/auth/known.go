@@ -20,8 +20,12 @@ import (
 const knownClientTTL = 30 * 24 * time.Hour
 
 // maxKnownPerAccount bounds the addresses remembered per account; a new one
-// beyond it forgets the one that signed in least recently.
-const maxKnownPerAccount = 16
+// beyond it forgets the one that signed in least recently. A known address
+// has no account-wide cap, only its own budget (60 guesses an hour), so the
+// bound also caps guessing by someone holding several of an account's known
+// addresses at 8 × 60 an hour. Eight covers a home, an office, a phone's
+// changing mobile addresses and some travel.
+const maxKnownPerAccount = 8
 
 // knownClients remembers, per account, the client addresses that signed in
 // to it in the last knownClientTTL. Only a sign-in or re-check that passed
@@ -29,6 +33,11 @@ const maxKnownPerAccount = 16
 // with the accounts, at most maxKnownPerAccount entries each; flooding
 // cannot grow it. It is kept in memory: a restart forgets it, and the
 // ceiling, which is in memory too, starts afresh.
+//
+// It is keyed by username, because the ceiling is checked before the account
+// is looked up. An account deleted and created again under the same name
+// inherits the old account's known addresses until they expire or the
+// server restarts; accounts are created only by the admin.
 type knownClients struct {
 	mu   sync.Mutex
 	now  func() time.Time
