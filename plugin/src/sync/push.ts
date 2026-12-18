@@ -553,7 +553,7 @@ function refusalNotice(code: ErrorCode, p: PendingCommit, r: CommitResult): Engi
   return {
     type: 'notice', code: tooLarge ? 'TOO_LARGE' : 'COMMIT_REJECTED', persistent: tooLarge,
     path: p.path, ...(tooLarge ? { reason: 'server' } : r.error?.message ? { reason: r.error.message } : {}),
-    message: `${p.path} was not synced: ${r.error?.message ?? 'rejected by the server'}`,
+    message: `${p.path} was not synced: ${r.error?.message || 'rejected by the server'}`,
   };
 }
 
@@ -562,7 +562,7 @@ async function applyRefused(run: CommitRun, op: Op, r: CommitResult, code: Error
   const { ctx } = run;
   const p = op.pending;
   await ctx.state.deletePending(p.fileId);
-  await ctx.state.putRefusal({ path: p.path, fingerprint: p.contentHash ?? DELETION_REFUSED, message: r.error?.message ?? 'rejected' });
+  await ctx.state.putRefusal({ path: p.path, fingerprint: p.contentHash ?? DELETION_REFUSED, message: r.error?.message || 'rejected' });
   // A resent pending commit may describe an older state of the
   // file: then the entry stays and the next round looks at the file
   // as it is now (the refusal only covers the refused content).
