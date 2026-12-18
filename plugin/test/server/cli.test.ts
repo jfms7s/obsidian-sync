@@ -11,6 +11,7 @@ import { cliOptions } from '../../esbuild.config.mjs';
 import { makeClient, type SimClient } from '../helpers/client';
 import { files, newUser, PASSPHRASE, text, type User } from '../helpers/fixture';
 import { startServer, type TestServer } from '../helpers/server';
+import { totpCode } from '../helpers/totp';
 
 let srv: TestServer;
 let work: string;
@@ -412,5 +413,62 @@ describe('obsync-cli --only', () => {
       expect(r.err).toMatch(/the vault folder does not exist/);
       expect(r.out + r.err).not.toMatch(leaks());
     });
+  });
+});
+
+describe('obsync-cli login with two-step sign-in on', () => {
+  let a: SimClient;
+  let user: User;
+  let secret: string;
+  let d: string;
+  const N = ['--name', 'totp'];
+  const login = (extra: string[]) =>
+    cli(['login', '--server', srv.url, '--username', user.username, '--device-name', 'PC', '--password-fd', '3', ...extra, ...N], user.password);
+
+  beforeAll(async () => {
+    user = await newUser(srv);
+    a = await makeClient(srv, user, { name: 'phone', vault: 'create' });
+    await a.adapter.write('inbox/video-harvest/link.md', text('https://example.com/v\n'));
+    await a.adapter.write('private/p.md', text('not for this PC\n'));
+    await a.engine.runCycle();
+    const setup = await a.api.totpBegin(user.password);
+    secret = setup.secret;
+    await a.api.totpConfirm(totpCode(secret));
+    d = join(work, 'totp-vault');
+    await mkdir(d);
+  });
+
+  it('says to pass --totp when the account asks for the second factor', async () => {
+    const r = await login([]);
+    expect(r.code).toBe(1);
+    expect(r.err).toMatch(/two-step sign-in is on for this account: run obsync-cli login again with --totp CODE/);
+    expect((await cli(['status', ...N])).out).toMatch(/not logged in/);
+  });
+
+  it('refuses a wrong code without saying which factor was wrong, and an empty one before asking the server', async () => {
+    const wrong = await login(['--totp', '000000']);
+    expect(wrong.code).toBe(1);
+    expect(wrong.err).toMatch(/wrong username, password or code/);
+    const empty = await login(['--totp', ' ']);
+    expect(empty.code).toBe(1);
+    expect(empty.err).toMatch(/--totp needs the code/);
+  });
+
+  it('logs in with the code once, then syncs unattended with the device token', async () => {
+    // The step totpConfirm used is spent; the next one is within the server's skew.
+    const r = await login(['--totp', totpCode(secret, Date.now(), 1)]);
+    expect(r.code, r.err).toBe(0);
+    expect(r.err + r.out).not.toContain(secret);
+    expect((await cli(['unlock', '--passphrase-fd', '3', ...N], PASSPHRASE)).code).toBe(0);
+    expect((await cli(['vaults', '--choose', a.vaultId, ...N])).code).toBe(0);
+    const first = await cli(['sync', ...N, '--vault-dir', d, '--init', '--only', 'inbox/video-harvest/', '--once']);
+    expect(first.code, first.err).toBe(0);
+    expect(await readText(join(d, 'inbox/video-harvest/link.md'))).toBe('https://example.com/v\n');
+    expect(await readText(join(d, 'private/p.md'))).toBeNull();
+    await a.adapter.write('inbox/video-harvest/second.md', text('another\n'));
+    await a.engine.runCycle();
+    const again = await cli(['sync', ...N, '--vault-dir', d, '--once']);
+    expect(again.code, again.err).toBe(0);
+    expect(await readText(join(d, 'inbox/video-harvest/second.md'))).toBe('another\n');
   });
 });
