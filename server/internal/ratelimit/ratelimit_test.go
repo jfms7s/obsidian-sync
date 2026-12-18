@@ -218,3 +218,23 @@ func TestRefund(t *testing.T) {
 		t.Fatal("refunds exceeded the burst")
 	}
 }
+
+// A full table refuses a new key with the wait until the first of the
+// buckets eviction looks at has refilled and can make room, not a fixed
+// guess: a has 1 of 2 tokens and is full 50 s after b is spent, b needs 2
+// minutes.
+func TestFullTableRefusalWaitsForTheOldestBucket(t *testing.T) {
+	clk := storetest.NewClock()
+	l := newLimiter(clk, 2, time.Minute, 2)
+	l.Take("a")
+	clk.Advance(10 * time.Second)
+	l.Take("b")
+	l.Take("b")
+	if ok, retry := l.Take("c"); ok || retry != 50*time.Second {
+		t.Fatalf("new key in a full table: %v %v, want refusal with a 50s retry", ok, retry)
+	}
+	clk.Advance(50 * time.Second)
+	if ok, _ := l.Take("c"); !ok {
+		t.Fatal("new key refused once a had refilled")
+	}
+}

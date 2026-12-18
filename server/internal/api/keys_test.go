@@ -2,6 +2,7 @@ package api_test
 
 import (
 	"bytes"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -210,5 +211,24 @@ func TestLoginLockoutIsPerClientAddress(t *testing.T) {
 	}
 	if w := e.serveProtoFrom(owner, "PUT", "/v1/keys", token, replacement("correct horse")); w.Code != http.StatusNoContent {
 		t.Fatalf("key replacement from another address = %d %q", w.Code, w.Body.Bytes())
+	}
+}
+
+// While the account's ceiling is spent by guesses from many addresses, a
+// signed-in device still replaces its key bundle from an address that has
+// never signed in: the re-check rides on the device's session, not the
+// ceiling. A login from that address is still refused.
+func TestKeyReplacementFromADeviceSkipsTheSpentCeiling(t *testing.T) {
+	e, token := keysEnv(t)
+	for i := 0; i < 50; i++ {
+		addr := fmt.Sprintf("198.51.100.%d:4000", i/5)
+		_ = e.serveProtoFrom(addr, "POST", "/v1/auth/login", "", &obsyncv1.LoginRequest{Username: "alice", Password: "guess"})
+	}
+	const roaming = "203.0.113.9:5000"
+	if w := e.serveProtoFrom(roaming, "POST", "/v1/auth/login", "", &obsyncv1.LoginRequest{Username: "alice", Password: "correct horse"}); w.Code != http.StatusTooManyRequests {
+		t.Fatalf("login from a new address with the ceiling spent = %d, want 429", w.Code)
+	}
+	if w := e.serveProtoFrom(roaming, "PUT", "/v1/keys", token, replacement("correct horse")); w.Code != http.StatusNoContent {
+		t.Fatalf("key replacement from the device = %d %q", w.Code, w.Body.Bytes())
 	}
 }

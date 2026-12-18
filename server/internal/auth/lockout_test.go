@@ -156,7 +156,8 @@ func TestSuccessDoesNotResetTheCeiling(t *testing.T) {
 	if _, err := svc.Login(from("203.0.113.9"), auth.LoginRequest{Username: "alice", Password: "correct horse"}); err != nil {
 		t.Fatalf("owner: %v", err)
 	}
-	if _, err := svc.Login(from("203.0.113.9"), auth.LoginRequest{Username: "alice", Password: "correct horse"}); !errors.Is(err, auth.ErrRateLimited) {
+	// From another address: the owner's is now known and skips the ceiling.
+	if _, err := svc.Login(from("203.0.113.10"), auth.LoginRequest{Username: "alice", Password: "correct horse"}); !errors.Is(err, auth.ErrRateLimited) {
 		t.Fatalf("after the ceiling's three attempts: err = %v, want rate limited", err)
 	}
 }

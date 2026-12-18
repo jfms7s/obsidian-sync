@@ -82,7 +82,9 @@ func (s *Service) BeginTOTP(ctx context.Context, userID, password string) (TOTPS
 // ConfirmTOTP turns TOTP on once code matches the pending secret, and
 // returns the recovery codes, shown this once.
 func (s *Service) ConfirmTOTP(ctx context.Context, userID, code string) ([]string, error) {
-	st, key, err := s.spendAttempt(ctx, userID)
+	// A code alone is no sign-in: a success gives the attempts back but
+	// does not make the address known.
+	st, key, user, err := s.spendAttempt(ctx, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -112,7 +114,7 @@ func (s *Service) ConfirmTOTP(ctx context.Context, userID, code string) ([]strin
 	if !done {
 		return nil, errTOTPNotBegun // another begin or confirm came first
 	}
-	s.limiter.Reset(key)
+	s.succeeded(ctx, key, user)
 	return shown, nil
 }
 
@@ -146,24 +148,25 @@ func (s *Service) NewRecoveryCodes(ctx context.Context, userID, password, code s
 }
 
 // spendAttempt loads the account's TOTP state and takes one attempt from
-// its login budget. key is the budget's key, to give it back on success.
-func (s *Service) spendAttempt(ctx context.Context, userID string) (store.TOTPState, string, error) {
-	user, err := s.st.UserByID(ctx, userID)
+// its login budget (see takeRecheck). key is the per-address budget's key,
+// to give it back on success; user is the account.
+func (s *Service) spendAttempt(ctx context.Context, userID string) (st store.TOTPState, key string, user store.User, err error) {
+	user, err = s.st.UserByID(ctx, userID)
 	if errors.Is(err, store.ErrNotFound) {
-		return store.TOTPState{}, "", ErrUnauthorized
+		return store.TOTPState{}, "", store.User{}, ErrUnauthorized
 	}
 	if err != nil {
-		return store.TOTPState{}, "", fmt.Errorf("look up user: %w", err)
+		return store.TOTPState{}, "", store.User{}, fmt.Errorf("look up user: %w", err)
 	}
-	key, err := s.takeAttempt(ctx, user.Username)
+	key, err = s.takeRecheck(ctx, user)
 	if err != nil {
-		return store.TOTPState{}, "", err
+		return store.TOTPState{}, "", store.User{}, err
 	}
-	st, err := s.st.TOTP(ctx, userID)
+	st, err = s.st.TOTP(ctx, userID)
 	if err != nil {
-		return store.TOTPState{}, "", err
+		return store.TOTPState{}, "", store.User{}, err
 	}
-	return st, key, nil
+	return st, key, user, nil
 }
 
 // verifyBothFactors checks the password and then the code (spending it), as
@@ -175,7 +178,7 @@ func (s *Service) verifyBothFactors(ctx context.Context, userID, password, code 
 	if len(password) > maxPasswordBytes {
 		return errPasswordTooLong()
 	}
-	st, key, err := s.spendAttempt(ctx, userID)
+	st, key, user, err := s.spendAttempt(ctx, userID)
 	if err != nil {
 		return err
 	}
@@ -195,7 +198,7 @@ func (s *Service) verifyBothFactors(ctx context.Context, userID, password, code 
 	if !ok {
 		return ErrWrongCode
 	}
-	s.limiter.Reset(key)
+	s.signedIn(ctx, key, user)
 	return nil
 }
 

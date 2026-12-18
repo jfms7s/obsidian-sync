@@ -66,6 +66,9 @@ func (ll *LoginLimiter) wait(key string) time.Duration { return ll.l.Wait(key) }
 // refund gives back an attempt taken from key but not used.
 func (ll *LoginLimiter) refund(key string) { ll.l.Refund(key) }
 
+// tracks reports whether key has a bucket.
+func (ll *LoginLimiter) tracks(key string) bool { return ll.l.Contains(key) }
+
 // RateLimitedError is ErrRateLimited for a username whose attempt budget is
 // spent, with the wait until its next attempt. errors.Is(err,
 // ErrRateLimited) holds for it.
@@ -95,4 +98,21 @@ func clientAddr(ctx context.Context) string {
 		return addr
 	}
 	return LocalClient
+}
+
+type sessionKey struct{}
+
+// WithSession returns ctx carrying sess, the device session a request was
+// authenticated with. Password re-checks by that session's user then spend
+// the device's budget instead of the per-username ceiling (see
+// Service.VerifyUserPassword). The API sets it for authenticated requests,
+// from the session Authenticate returned for the same request.
+func WithSession(ctx context.Context, sess Session) context.Context {
+	return context.WithValue(ctx, sessionKey{}, sess)
+}
+
+// sessionFrom is ctx's device session, if it carries one.
+func sessionFrom(ctx context.Context) (Session, bool) {
+	sess, ok := ctx.Value(sessionKey{}).(Session)
+	return sess, ok
 }

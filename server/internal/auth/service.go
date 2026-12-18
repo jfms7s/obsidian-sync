@@ -57,17 +57,26 @@ type Session struct {
 // maxPasswordBytes bounds the input to a password check.
 const maxPasswordBytes = limits.MaxPasswordBytes
 
-// The two login budgets every password attempt spends from (see takeAttempt).
+// The login budgets password attempts spend from (see takeAttempt and
+// takeRecheck).
 //
 // The per-address budget (username plus client address) is 5 attempts, then
 // one a minute. The ceiling (username alone) is 50 attempts, then one every
 // 30 seconds. The ceiling's refill must stay above what one address can
 // sustain (60 an hour) so a single address can never spend it alone.
+//
+// The per-device budget replaces the ceiling for re-checks sent with a
+// device's session: 10 attempts, then one every 2 minutes. It bounds a stolen
+// device token used from many addresses to 30 guesses an hour, a quarter of
+// what the ceiling allows, while a device's owner retyping a password is
+// stopped first by the per-address budget.
 const (
 	addrBurst     = 5
 	addrRefill    = time.Minute
 	ceilingBurst  = 50
 	ceilingRefill = 30 * time.Second
+	deviceBurst   = 10
+	deviceRefill  = 2 * time.Minute
 )
 
 type Options struct {
@@ -79,6 +88,10 @@ type Options struct {
 	// Ceiling is the per-username budget across all addresses; nil = 50
 	// attempts, then one every 30 seconds.
 	Ceiling *LoginLimiter
+	// Devices is the per-device budget of re-checks sent with a device's
+	// session, in place of the ceiling; nil = 10 attempts, then one every 2
+	// minutes.
+	Devices *LoginLimiter
 	// MaxConcurrentVerifies bounds how many password checks (each allocating
 	// Params.Memory) run at once. Zero = runtime.GOMAXPROCS(0).
 	MaxConcurrentVerifies int
@@ -92,6 +105,8 @@ type Service struct {
 	now       func() time.Time
 	limiter   *LoginLimiter // per username and client address
 	ceiling   *LoginLimiter // per username
+	devices   *LoginLimiter // per device, for re-checks with a session
+	known     *knownClients // addresses that signed in, per username
 	dummyHash string
 	verifying chan struct{}                                // semaphore around verify
 	verify    func(password, encoded string) (bool, error) // VerifyPassword; replaced in tests
@@ -107,6 +122,9 @@ func NewService(st Store, opts Options) (*Service, error) {
 	if opts.Ceiling == nil {
 		opts.Ceiling = NewLoginLimiter(ceilingBurst, ceilingRefill, opts.Now)
 	}
+	if opts.Devices == nil {
+		opts.Devices = NewLoginLimiter(deviceBurst, deviceRefill, opts.Now)
+	}
 	if opts.Params == (Params{}) {
 		opts.Params = DefaultParams
 	}
@@ -117,8 +135,8 @@ func NewService(st Store, opts Options) (*Service, error) {
 	if err != nil {
 		return nil, fmt.Errorf("dummy hash: %w", err)
 	}
-	return &Service{st: st, now: opts.Now, limiter: opts.Limiter, ceiling: opts.Ceiling, dummyHash: dummy,
-		verifying: make(chan struct{}, opts.MaxConcurrentVerifies), verify: VerifyPassword, metrics: opts.Metrics}, nil
+	return &Service{st: st, now: opts.Now, limiter: opts.Limiter, ceiling: opts.Ceiling, devices: opts.Devices,
+		known: newKnownClients(opts.Now), dummyHash: dummy, verifying: make(chan struct{}, opts.MaxConcurrentVerifies), verify: VerifyPassword, metrics: opts.Metrics}, nil
 }
 
 // checkPassword runs verify once a semaphore slot is free. If ctx ends while
@@ -172,11 +190,23 @@ func limiterKey(username string) string {
 // fresh 50 attempts each time the owner signs in, and it would not help the
 // owner while the ceiling is spent (the attempt is refused before it can
 // succeed). The ceiling refills fully in 25 minutes.
+//
+// What helps the owner instead: an address that signed in to the account in
+// the last knownClientTTL (see knownClients) skips the ceiling and spends
+// only its own budget, so a few addresses keeping the ceiling spent cannot
+// keep the owner from signing in from home. Re-checks sent with a device's
+// session use takeRecheck.
 func (s *Service) takeAttempt(ctx context.Context, username string) (string, error) {
-	name := limiterKey(username)
+	name, addr := limiterKey(username), clientAddr(ctx)
 	// Usernames cannot contain spaces (ValidUsername), so the key is
 	// unambiguous.
-	key := name + " " + clientAddr(ctx)
+	key := name + " " + addr
+	if s.known.knows(name, addr) {
+		if ok, wait := s.limiter.TakeWait(key); !ok {
+			return "", &RateLimitedError{RetryAfter: wait}
+		}
+		return key, nil
+	}
 	if ok, wait := s.limiter.TakeWait(key); !ok {
 		return "", &RateLimitedError{RetryAfter: max(wait, s.ceiling.wait(name))}
 	}
@@ -185,6 +215,66 @@ func (s *Service) takeAttempt(ctx context.Context, username string) (string, err
 		return "", &RateLimitedError{RetryAfter: wait}
 	}
 	return key, nil
+}
+
+// takeRecheck spends one attempt for a password or code re-check by user,
+// who is signed in. When ctx carries a session of user's (the API sets it for
+// authenticated requests, see WithSession), the attempt comes from the
+// per-address budget and the device's own budget instead of the ceiling, so
+// a spent ceiling does not stop a signed-in device from re-entering the
+// password; guessing with one device token stays bounded across addresses
+// by the device's budget. Without such a session it is takeAttempt.
+//
+// The per-address token is given back when the device's budget refuses, as
+// takeAttempt does for the ceiling. Someone holding a stolen copy of a
+// device token can keep that device's budget spent, which stops the owner's
+// re-checks on that device until they stop; revoking the device ends it, and
+// the owner can still sign in from a known address. A device the per-device table cannot
+// take on (full of restricting buckets, see ratelimit.Limiter) falls back to
+// the ceiling, so filling that table with many devices of one's own account
+// leaves others no worse off than before device budgets existed.
+func (s *Service) takeRecheck(ctx context.Context, user store.User) (string, error) {
+	sess, ok := sessionFrom(ctx)
+	if !ok || sess.UserID != user.ID || sess.DeviceID == "" {
+		return s.takeAttempt(ctx, user.Username)
+	}
+	key := limiterKey(user.Username) + " " + clientAddr(ctx)
+	if ok, wait := s.limiter.TakeWait(key); !ok {
+		return "", &RateLimitedError{RetryAfter: max(wait, s.devices.wait(sess.DeviceID))}
+	}
+	tracked := s.devices.tracks(sess.DeviceID)
+	ok, wait := s.devices.TakeWait(sess.DeviceID)
+	if !ok && !tracked {
+		// The per-device table is full: the ceiling decides, as it did
+		// before device budgets.
+		ok, wait = s.ceiling.TakeWait(limiterKey(user.Username))
+	}
+	if !ok {
+		s.limiter.refund(key)
+		return "", &RateLimitedError{RetryAfter: wait}
+	}
+	return key, nil
+}
+
+// succeeded is a check by user that passed in full. It gives back the
+// per-address attempts of key and, for a re-check sent with user's device
+// session, that device's budget, from whatever address the success came
+// from. So if a copy of a device token is stolen, the owner's next success
+// on that device gives the thief a fresh 10 guesses; the thief still never
+// gets more than that between two of the owner's successes.
+func (s *Service) succeeded(ctx context.Context, key string, user store.User) {
+	s.limiter.Reset(key)
+	if sess, ok := sessionFrom(ctx); ok && sess.UserID == user.ID && sess.DeviceID != "" {
+		s.devices.Reset(sess.DeviceID)
+	}
+}
+
+// signedIn is a password check by user that passed in full: succeeded, and
+// ctx's client address is remembered as one that signed in to the account
+// (see takeAttempt).
+func (s *Service) signedIn(ctx context.Context, key string, user store.User) {
+	s.succeeded(ctx, key, user)
+	s.known.remember(limiterKey(user.Username), clientAddr(ctx))
 }
 
 func errPasswordTooLong() error {
@@ -237,7 +327,7 @@ func (s *Service) login(ctx context.Context, req LoginRequest) (LoginResult, err
 	if err := s.requireSecondFactor(ctx, user.ID, req.TOTPCode); err != nil {
 		return LoginResult{}, err
 	}
-	s.limiter.Reset(key)
+	s.signedIn(ctx, key, user)
 	return s.openDevice(ctx, user.ID, req)
 }
 
@@ -321,9 +411,10 @@ func (s *Service) openDevice(ctx context.Context, userID string, req LoginReques
 
 // VerifyUserPassword checks the account password of an authenticated user,
 // for actions a device token alone must not authorize. It shares Login's
-// attempt budgets (per username and client address, and per username; see
-// takeAttempt), verification semaphore and password cap, so guessing here
-// costs the same as guessing at login. It returns nil,
+// per-address budget, verification semaphore and password cap, so guessing
+// here costs an address the same as guessing at login. Sent with the user's
+// device session (WithSession) it spends that device's budget instead of the
+// ceiling (see takeRecheck); without one, the ceiling, as Login. It returns nil,
 // ErrPasswordRequired (empty password, no attempt spent), ErrWrongPassword,
 // ErrRateLimited (a *RateLimitedError when a budget is spent),
 // ErrUnauthorized (the user no longer exists) or an
@@ -342,7 +433,7 @@ func (s *Service) VerifyUserPassword(ctx context.Context, userID, password strin
 	if err != nil {
 		return fmt.Errorf("look up user: %w", err)
 	}
-	key, err := s.takeAttempt(ctx, user.Username)
+	key, err := s.takeRecheck(ctx, user)
 	if err != nil {
 		return err
 	}
@@ -356,7 +447,7 @@ func (s *Service) VerifyUserPassword(ctx context.Context, userID, password strin
 	if !ok {
 		return ErrWrongPassword
 	}
-	s.limiter.Reset(key)
+	s.signedIn(ctx, key, user)
 	return nil
 }
 
