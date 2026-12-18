@@ -143,9 +143,12 @@ function topLevel(first: string | undefined, io: Io): number | null {
 /** The message for arguments parseArgs refused. */
 function parseFailure(command: Command, err: unknown): string {
   // A stray argument after --only is a folder name: sync's logs name no folder, so its errors quote no argument.
+  // After --totp it is likely the second half of a code shown as "123 456": login quotes none either.
   const code = (err as { code?: unknown }).code;
   const quotesArgument = code === 'ERR_PARSE_ARGS_UNEXPECTED_POSITIONAL' || code === 'ERR_PARSE_ARGS_UNKNOWN_OPTION';
-  return command === 'sync' && quotesArgument ? 'unexpected argument; each folder needs its own --only' : (err as Error).message;
+  if (command === 'sync' && quotesArgument) return 'unexpected argument; each folder needs its own --only';
+  if (command === 'login' && code === 'ERR_PARSE_ARGS_UNEXPECTED_POSITIONAL') return 'unexpected argument; quote a code that has a space in it: --totp "CODE"';
+  return (err as Error).message;
 }
 
 /** Runs one command; resolves with the exit code. */
