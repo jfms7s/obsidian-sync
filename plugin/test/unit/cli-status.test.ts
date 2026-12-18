@@ -122,6 +122,14 @@ describe('obsync-cli status: the setup lines', () => {
     expect(lineFor(other.lines, 'vault')).toBe('vault:    none chosen (obsync-cli vaults)');
   });
 
+  // logout deletes the state, so another account's vault only gets here in a
+  // copied or hand-edited state directory; status must still not call it ready.
+  it('exits 2 when the stored vault was chosen by another account', async () => {
+    const dir = await ready();
+    await seed(dir, (ps) => ps.state.setVault(vaultOf('someone-else')));
+    expect((await statusOf(dir)).code).toBe(2);
+  });
+
   it('lists the --only folders when the state was set up with them', async () => {
     const dir = await ready();
     await seed(dir, (ps) => ps.state.setSetting(ONLY_SETTING, ['a/', 'b/c/']));
