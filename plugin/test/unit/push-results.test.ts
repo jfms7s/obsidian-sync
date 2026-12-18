@@ -151,7 +151,9 @@ describe('pushRound: commit results', () => {
     ]);
   });
 
-  it('refuses an INVALID file with the server reason, and without one says nothing', async () => {
+  // A protobuf error with no message decodes as '': the notice and the stored
+  // refusal then fall back to a generic reason rather than an empty one.
+  it('refuses an INVALID file with the server reason, and without one gives a generic reason', async () => {
     const d = await device('pr-invalid');
     await d.write('a.md', 'x\n');
     d.script.answer = { code: ErrorCode.INVALID, message: 'bad meta' };
@@ -161,9 +163,9 @@ describe('pushRound: commit results', () => {
     await d.run();
     expect(d.notices()).toEqual([
       { type: 'notice', code: 'COMMIT_REJECTED', persistent: false, path: 'a.md', reason: 'bad meta', message: 'a.md was not synced: bad meta' },
-      { type: 'notice', code: 'COMMIT_REJECTED', persistent: false, path: 'b.md', message: 'b.md was not synced: ' },
+      { type: 'notice', code: 'COMMIT_REJECTED', persistent: false, path: 'b.md', message: 'b.md was not synced: rejected by the server' },
     ]);
-    expect(await d.state.getRefusal('b.md')).toMatchObject({ message: '' });
+    expect(await d.state.getRefusal('b.md')).toMatchObject({ message: 'rejected' });
     expect(await d.dirty()).toEqual([]);
   });
 
