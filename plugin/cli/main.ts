@@ -467,8 +467,10 @@ async function setupLines(st: CliState, session: NonNullable<Awaited<ReturnType<
   line('account', `${session.username}, device "${session.deviceName}"`);
   const keys = await account.loadUserKeys(st, session.userId);
   line('keys', keys ? 'unlocked' : 'locked (obsync-cli unlock)');
-  const vault = await st.getVault();
-  line('vault', vault && vault.userId === session.userId ? `${vault.name} (${vault.vaultId})` : 'none chosen (obsync-cli vaults)');
+  const stored = await st.getVault();
+  // A vault chosen by another account (a copied state) is no vault for this one.
+  const vault = stored?.userId === session.userId ? stored : null;
+  line('vault', vault ? `${vault.name} (${vault.vaultId})` : 'none chosen (obsync-cli vaults)');
   const folder = await st.getSetting<string | null>(VAULT_DIR_SETTING, null);
   line('folder', folder ?? 'none yet (obsync-cli sync --vault-dir DIR --init)');
   const only = await st.getSetting<string[] | null>(ONLY_SETTING, null);
