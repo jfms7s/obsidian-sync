@@ -60,6 +60,13 @@ describe('obsync-cli arguments', () => {
     expect(USAGE).toMatch(/--totp CODE/);
   });
 
+  it('names no argument value when login gets a stray argument (an unquoted "123 456" code)', async () => {
+    const a = io();
+    expect(await run(['login', '--server', 'https://s', '--username', 'u', '--totp', '123', '456'], a.io)).toBe(1);
+    expect(a.r.err).toMatch(/quote a code that has a space/);
+    expect(a.r.err).not.toMatch(/456/);
+  });
+
   it('names no argument value when sync gets a stray argument (a forgotten --only)', async () => {
     const a = io();
     expect(await run(['sync', '--only', 'mimir/', 'people/'], a.io)).toBe(1);
