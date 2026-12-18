@@ -446,7 +446,8 @@ describe('obsync-cli login with two-step sign-in on', () => {
   });
 
   it('refuses a wrong code without saying which factor was wrong, and an empty one before asking the server', async () => {
-    const wrong = await login(['--totp', '000000']);
+    const right = totpCode(secret);
+    const wrong = await login(['--totp', right.slice(0, 5) + String((Number(right[5]) + 5) % 10)]);
     expect(wrong.code).toBe(1);
     expect(wrong.err).toMatch(/wrong username, password or code/);
     const empty = await login(['--totp', ' ']);

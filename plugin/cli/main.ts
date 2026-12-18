@@ -26,9 +26,12 @@ export const USAGE = `obsync-cli ${VERSION}: sync an Obsidian vault folder with 
 Usage: obsync-cli <command> [options]
 
 Commands:
-  login   --server URL --username NAME [--device-name NAME] [--password-fd N]
+  login   --server URL --username NAME [--device-name NAME] [--password-fd N] [--totp CODE]
           Log this machine in as a new device. The password is read from the
-          terminal, or from file descriptor N; never from an argument.
+          terminal, or from file descriptor N; never from an argument. With
+          two-step sign-in on, --totp gives the code from the authenticator
+          app (or a recovery code); it is needed only at login, and the
+          server accepts each code once.
   unlock  [--recovery] [--passphrase-fd N]
           Unlock the account's encryption keys with the passphrase (or, with
           --recovery, the 24 recovery words). Set the keys up in Obsidian first.
@@ -81,7 +84,7 @@ const GLOBAL = {
 } as const;
 
 const COMMANDS = {
-  login: { server: { type: 'string' }, username: { type: 'string' }, 'device-name': { type: 'string' }, 'password-fd': { type: 'string' } },
+  login: { server: { type: 'string' }, username: { type: 'string' }, 'device-name': { type: 'string' }, 'password-fd': { type: 'string' }, totp: { type: 'string' } },
   unlock: { recovery: { type: 'boolean' }, 'passphrase-fd': { type: 'string' } },
   vaults: { choose: { type: 'string' } },
   sync: { 'vault-dir': { type: 'string' }, once: { type: 'boolean' }, init: { type: 'boolean' }, only: { type: 'string', multiple: true }, 'config-dir': { type: 'string' }, 'no-trash': { type: 'boolean' } },
@@ -288,13 +291,13 @@ async function login(ps: PersistentState, values: Values, io: Io, log: Logger): 
   const server = required(values, 'server');
   const username = required(values, 'username');
   const deviceName = typeof values['device-name'] === 'string' ? values['device-name'] : `obsync-cli on ${hostname()}`;
+  const totpCode = secondFactor(values);
   const password = await secret(fd(values, 'password-fd'), `Password for ${username}: `, 'the password', '--password-fd');
   let session;
   try {
-    session = await account.login(ps.state, server, username, password, deviceName, `cli-${process.platform}`, deps(io));
+    session = await account.login(ps.state, server, username, password, deviceName, `cli-${process.platform}`, { ...deps(io), ...(totpCode ? { totpCode } : {}) });
   } catch (err) {
-    if (err instanceof ApiError && (err.code === ErrorCode.UNAUTHORIZED || err.code === ErrorCode.WRONG_PASSWORD)) throw new CliError('wrong username or password');
-    throw err;
+    throw loginFailure(err, totpCode !== '');
   }
   await ps.save();
   log.info(`logged in to ${session.serverUrl} as ${username}, device "${deviceName}"`);
@@ -302,6 +305,26 @@ async function login(ps: PersistentState, values: Values, io: Io, log: Logger): 
   await ps.save();
   io.out(st === 'unlocked' ? 'Next: obsync-cli vaults\n' : st === 'needs-unlock' ? 'Next: obsync-cli unlock\n' : `${noKeysHint(st)}\n`);
   return EXIT_OK;
+}
+
+/** --totp: the second factor, or '' when not given. Given but blank is a mistake, refused before the server spends an attempt. */
+function secondFactor(values: Values): string {
+  const v = values.totp;
+  if (v === undefined) return '';
+  if (typeof v !== 'string' || v.trim() === '') throw new CliError('--totp needs the code from your authenticator app, or a recovery code');
+  return v.trim();
+}
+
+/** What a refused login says. The server does not say which factor was wrong, so neither does this. */
+function loginFailure(err: unknown, sentCode: boolean): unknown {
+  if (!(err instanceof ApiError)) return err;
+  if (err.code === ErrorCode.SECOND_FACTOR_REQUIRED) {
+    return new CliError('two-step sign-in is on for this account: run obsync-cli login again with --totp CODE (the code from your authenticator app, or a recovery code)');
+  }
+  if (err.code === ErrorCode.UNAUTHORIZED || err.code === ErrorCode.WRONG_PASSWORD) {
+    return new CliError(sentCode ? 'wrong username, password or code' : 'wrong username or password');
+  }
+  return err;
 }
 
 function noKeysHint(st: account.KeyStatus): string {

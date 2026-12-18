@@ -155,6 +155,27 @@ describe('obsync-cli login', () => {
     expect(await run(args, b.io)).toBe(1);
     expect(b.r.log).toMatch(/cannot reach the server: /);
   });
+
+  it('sends --totp as the second factor, and says what to do when the server asks for one or refuses it', async () => {
+    const dir = await temp();
+    const args = ['login', '--server', 'https://s', '--username', 'x', '--state-dir', dir];
+    fakes.login.mockRejectedValueOnce(new ApiError(ErrorCode.SECOND_FACTOR_REQUIRED, 'enter the code', 401));
+    const a = io();
+    expect(await run(args, a.io)).toBe(1);
+    expect(a.r.log).toMatch(/error: two-step sign-in is on for this account: run obsync-cli login again with --totp CODE/);
+    for (const code of [ErrorCode.UNAUTHORIZED, ErrorCode.WRONG_PASSWORD]) {
+      fakes.login.mockRejectedValueOnce(new ApiError(code, 'nope', 401));
+      const b = io();
+      expect(await run([...args, '--totp', ' 123 456 '], b.io)).toBe(1);
+      expect(b.r.log).toMatch(/error: wrong username, password or code/);
+      expect(b.r.log).not.toMatch(/123/);
+    }
+    expect(fakes.login.mock.calls.at(-1)![6]).toEqual({ totpCode: '123 456' });
+    fakes.login.mockRejectedValueOnce(new ApiError(ErrorCode.RATE_LIMITED, 'too many attempts', 429));
+    const c = io();
+    expect(await run([...args, '--totp', '123456'], c.io)).toBe(1);
+    expect(c.r.log).toMatch(/the server said: too many attempts/);
+  });
 });
 
 describe('obsync-cli unlock', () => {

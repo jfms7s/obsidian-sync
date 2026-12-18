@@ -268,6 +268,8 @@ obsync-cli sync --vault-dir ~/Documents/Vault --init --once
 
 The password and the passphrase are typed with echo off. A script can pass them on a file descriptor instead (`--password-fd 3 3<password-file`, `--passphrase-fd`); they are never accepted as arguments.
 
+If the account has two-step sign-in on, add `--totp CODE` with the current code from your authenticator app, or one of your recovery codes. Login is the only step that needs it: the device token it gets keeps working, so the service below runs with no code. An authenticator code expires within about a minute and the server accepts each code once, which is why it may be an argument; a recovery code stays valid until a login spends it, so if a login with one fails, it is left in your shell history. Without `--totp` such a login stops with a message asking for it, and a wrong code is answered as a wrong password is; both count against the login limit.
+
 The first `sync` of a folder needs `--init`. It ties this login to that folder, and every later run refuses any other folder, so a typo cannot upload the wrong one. As when you add a device in Obsidian, a folder that already holds the vault is merged with the server's copy; for a clean start, use an empty folder.
 
 ### Run it as a service
