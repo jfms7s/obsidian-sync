@@ -33,24 +33,16 @@ type revocableVaults struct {
 	*vaultsvc.Service
 	mu      sync.Mutex
 	revoked map[string]bool // vault id
-	calls   int             // Authorize calls
 }
 
 func (v *revocableVaults) Authorize(ctx context.Context, userID, vaultID string, action vaultsvc.Action) (store.Vault, error) {
 	v.mu.Lock()
 	revoked := v.revoked[vaultID]
-	v.calls++
 	v.mu.Unlock()
 	if revoked {
 		return store.Vault{}, apperr.ErrVaultNotFound
 	}
 	return v.Service.Authorize(ctx, userID, vaultID, action)
-}
-
-func (v *revocableVaults) callCount() int {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	return v.calls
 }
 
 func (v *revocableVaults) revoke(vaultID string) {
