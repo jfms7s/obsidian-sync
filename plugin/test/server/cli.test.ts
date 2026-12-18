@@ -42,6 +42,10 @@ function start(args: string[], secret?: string): { child: ChildProcess; done: Pr
   child.stdout!.on('data', (d: Buffer) => (out += d.toString()));
   child.stderr!.on('data', (d: Buffer) => (err += d.toString()));
   const fd3 = child.stdio[3] as NodeJS.WritableStream;
+  // A CLI that refuses its arguments exits without reading fd 3; the write then fails with EPIPE or ECONNRESET.
+  fd3.on('error', (e: NodeJS.ErrnoException) => {
+    if (e.code !== 'EPIPE' && e.code !== 'ECONNRESET') throw e;
+  });
   if (secret !== undefined) fd3.end(`${secret}\n`);
   else fd3.end();
   const done = new Promise<Result>((resolve) => child.on('close', (code) => resolve({ code, out, err })));
