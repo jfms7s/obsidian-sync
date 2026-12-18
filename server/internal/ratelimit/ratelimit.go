@@ -25,8 +25,9 @@ const evictScan = 8
 // refilled to Burst. A bucket that is still restricting is never evicted,
 // since forgetting it would restore its burst: flooding throwaway keys would
 // otherwise reset a victim's limit. If no bucket can be evicted the new key is
-// refused, so under such a flood unknown keys fail closed while memory stays
-// bounded.
+// refused with the wait until the first of the oldest buckets has refilled
+// and can make room, so under such a flood unknown keys fail closed while
+// memory stays bounded, and are told when to come back.
 type Limiter struct {
 	mu       sync.Mutex
 	burst    float64
@@ -97,10 +98,10 @@ func (l *Limiter) Take(key string) (bool, time.Duration) {
 		l.lru.MoveToFront(e)
 		b = e.Value.(*bucket)
 	} else {
-		if l.lru.Len() >= l.maxKeys && !l.evict(now) {
-			// Every candidate is still restricting; the oldest one frees up
-			// within at most Burst intervals, so suggest one interval.
-			return false, l.interval
+		if l.lru.Len() >= l.maxKeys {
+			if ok, wait := l.evict(now); !ok {
+				return false, wait
+			}
 		}
 		b = &bucket{key: key, tokens: l.burst, last: now}
 		l.buckets[key] = l.lru.PushFront(b)
@@ -183,15 +184,27 @@ func (l *Limiter) wait(tokens float64) time.Duration {
 
 // evict removes the least recently used bucket that is full at now, scanning
 // at most evictScan buckets from the back, and reports whether it found one.
-func (l *Limiter) evict(now time.Time) bool {
+// If it found none it returns how long until the first scanned bucket is
+// full: the wait before a new key can be tracked, if nothing else changes.
+func (l *Limiter) evict(now time.Time) (bool, time.Duration) {
 	e := l.lru.Back()
+	var wait time.Duration
 	for i := 0; i < evictScan && e != nil; i, e = i+1, e.Prev() {
 		b := e.Value.(*bucket)
-		if l.refilled(b, now) >= l.burst {
+		tokens := l.refilled(b, now)
+		if tokens >= l.burst {
 			l.lru.Remove(e)
 			delete(l.buckets, b.key)
-			return true
+			return true, 0
+		}
+		if w := l.untilFull(tokens); i == 0 || w < wait {
+			wait = w
 		}
 	}
-	return false
+	return false, wait
+}
+
+// untilFull is how long a bucket holding tokens (< Burst) takes to refill.
+func (l *Limiter) untilFull(tokens float64) time.Duration {
+	return time.Duration(math.Round((l.burst - tokens) * float64(l.interval)))
 }

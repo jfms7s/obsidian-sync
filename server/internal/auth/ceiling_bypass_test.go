@@ -10,6 +10,7 @@ import (
 	"github.com/jfms7s/obsidian-sync/server/internal/auth"
 	"github.com/jfms7s/obsidian-sync/server/internal/ids"
 	"github.com/jfms7s/obsidian-sync/server/internal/store"
+	"github.com/jfms7s/obsidian-sync/server/internal/store/storetest"
 )
 
 // The per-username ceiling bounds guessing spread over many addresses, but
@@ -17,13 +18,18 @@ import (
 // the owner: an address that signed in to the account recently, and a
 // password re-check sent with a valid device session.
 
-// spendCeiling spends username's ceiling with wrong guesses from ten
-// addresses, five each (each address's own budget).
+// spendCeiling spends username's ceiling with wrong guesses from many
+// addresses, five each (each address's own budget), until a fresh address
+// is refused.
 func spendCeiling(t *testing.T, svc *auth.Service, username string) {
 	t.Helper()
-	for i := 0; i < 50; i++ {
+	for i := 0; i < 60; i++ {
 		addr := from(fmt.Sprintf("198.51.100.%d", i/5))
-		if _, err := svc.Login(addr, auth.LoginRequest{Username: username, Password: "guess"}); !errors.Is(err, auth.ErrInvalidCredentials) {
+		_, err := svc.Login(addr, auth.LoginRequest{Username: username, Password: "guess"})
+		if errors.Is(err, auth.ErrRateLimited) {
+			break
+		}
+		if !errors.Is(err, auth.ErrInvalidCredentials) {
 			t.Fatalf("guess %d: err = %v, want invalid credentials", i, err)
 		}
 	}
@@ -236,5 +242,51 @@ func TestSessionOfAnotherAccountUsesTheCeiling(t *testing.T) {
 	foreign := auth.WithSession(from("203.0.113.50"), auth.Session{UserID: "someone-else", DeviceID: "dev"})
 	if err := svc.VerifyUserPassword(foreign, id, "correct horse"); !errors.Is(err, auth.ErrRateLimited) {
 		t.Fatalf("re-check with another account's session: err = %v, want rate limited", err)
+	}
+}
+
+// A device the per-device table cannot take on (every bucket still
+// restricting) falls back to the ceiling: filling that table with devices
+// of one's own account leaves no one worse off than the ceiling did.
+func TestFullDeviceTableFallsBackToTheCeiling(t *testing.T) {
+	st, clk := storetest.New(t)
+	seedAlice(t, st, mustHash(t, "correct horse"))
+	devices := auth.NewLoginLimiter(10, 2*time.Minute, clk.Now)
+	auth.SetMaxTrackedKeys(devices, 1)
+	svc := newServiceWith(t, st, auth.Options{Params: auth.FastParams, Now: clk.Now, Devices: devices})
+	id := aliceID(t, st)
+	filler, _ := withDevice(t, svc, "203.0.113.40")
+	if err := svc.VerifyUserPassword(filler, id, "guess"); !errors.Is(err, auth.ErrWrongPassword) {
+		t.Fatalf("filler guess: err = %v", err)
+	}
+	device, _ := withDevice(t, svc, "203.0.113.50")
+	if err := svc.VerifyUserPassword(device, id, "correct horse"); err != nil {
+		t.Fatalf("re-check with the ceiling unspent: %v", err)
+	}
+	spendCeiling(t, svc, "alice")
+	if err := svc.VerifyUserPassword(device, id, "correct horse"); !errors.Is(err, auth.ErrRateLimited) {
+		t.Fatalf("re-check with the device table full and the ceiling spent: err = %v, want rate limited", err)
+	}
+}
+
+// A re-check that passes restores the device's budget, as a success restores
+// the address's.
+func TestRecheckSuccessRestoresTheDeviceBudget(t *testing.T) {
+	svc, st, _ := newService(t)
+	id := aliceID(t, st)
+	_, sess := withDevice(t, svc, "203.0.113.50")
+	at := func(i int) context.Context {
+		return auth.WithSession(from(fmt.Sprintf("198.51.100.%d", i)), sess)
+	}
+	for i := 0; i < 9; i++ {
+		_ = svc.VerifyUserPassword(at(i), id, "guess")
+	}
+	if err := svc.VerifyUserPassword(at(9), id, "correct horse"); err != nil {
+		t.Fatal(err)
+	}
+	for i := 10; i < 20; i++ {
+		if err := svc.VerifyUserPassword(at(i), id, "guess"); !errors.Is(err, auth.ErrWrongPassword) {
+			t.Fatalf("guess %d after a success: err = %v, want wrong password", i, err)
+		}
 	}
 }
