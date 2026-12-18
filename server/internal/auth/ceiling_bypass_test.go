@@ -38,22 +38,22 @@ func spendCeiling(t *testing.T, svc *auth.Service, username string) {
 	}
 }
 
-func loginFrom(svc *auth.Service, addr context.Context, password string) (auth.LoginResult, error) {
+func loginFrom(addr context.Context, svc *auth.Service, password string) (auth.LoginResult, error) {
 	return svc.Login(addr, auth.LoginRequest{Username: "alice", Password: password, DeviceName: "d"})
 }
 
 func TestKnownAddressSkipsTheSpentCeiling(t *testing.T) {
 	svc, _, clk := newService(t)
 	home := from("203.0.113.9")
-	if _, err := loginFrom(svc, home, "correct horse"); err != nil {
+	if _, err := loginFrom(home, svc, "correct horse"); err != nil {
 		t.Fatal(err)
 	}
 	clk.Advance(29 * 24 * time.Hour)
 	spendCeiling(t, svc, "alice")
-	if _, err := loginFrom(svc, home, "correct horse"); err != nil {
+	if _, err := loginFrom(home, svc, "correct horse"); err != nil {
 		t.Fatalf("owner from an address that signed in 29 days ago: %v", err)
 	}
-	if _, err := loginFrom(svc, from("203.0.113.10"), "correct horse"); !errors.Is(err, auth.ErrRateLimited) {
+	if _, err := loginFrom(from("203.0.113.10"), svc, "correct horse"); !errors.Is(err, auth.ErrRateLimited) {
 		t.Fatalf("owner from a new address: err = %v, want rate limited", err)
 	}
 }
@@ -61,12 +61,12 @@ func TestKnownAddressSkipsTheSpentCeiling(t *testing.T) {
 func TestKnownAddressIsForgottenAfter30Days(t *testing.T) {
 	svc, _, clk := newService(t)
 	home := from("203.0.113.9")
-	if _, err := loginFrom(svc, home, "correct horse"); err != nil {
+	if _, err := loginFrom(home, svc, "correct horse"); err != nil {
 		t.Fatal(err)
 	}
 	clk.Advance(30*24*time.Hour + time.Second)
 	spendCeiling(t, svc, "alice")
-	if _, err := loginFrom(svc, home, "correct horse"); !errors.Is(err, auth.ErrRateLimited) {
+	if _, err := loginFrom(home, svc, "correct horse"); !errors.Is(err, auth.ErrRateLimited) {
 		t.Fatalf("address last signed in over 30 days ago: err = %v, want rate limited", err)
 	}
 }
@@ -76,17 +76,17 @@ func TestKnownAddressIsForgottenAfter30Days(t *testing.T) {
 func TestKnownAddressKeepsItsOwnBudget(t *testing.T) {
 	svc, _, _ := newService(t)
 	home := from("203.0.113.9")
-	if _, err := loginFrom(svc, home, "correct horse"); err != nil {
+	if _, err := loginFrom(home, svc, "correct horse"); err != nil {
 		t.Fatal(err)
 	}
 	spendCeiling(t, svc, "alice")
 	checks := countingVerify(svc)
 	for i := 0; i < 5; i++ {
-		if _, err := loginFrom(svc, home, "guess"); !errors.Is(err, auth.ErrInvalidCredentials) {
+		if _, err := loginFrom(home, svc, "guess"); !errors.Is(err, auth.ErrInvalidCredentials) {
 			t.Fatalf("guess %d from the known address: err = %v, want invalid credentials", i, err)
 		}
 	}
-	if _, err := loginFrom(svc, home, "correct horse"); !errors.Is(err, auth.ErrRateLimited) {
+	if _, err := loginFrom(home, svc, "correct horse"); !errors.Is(err, auth.ErrRateLimited) {
 		t.Fatalf("sixth attempt from the known address: err = %v, want rate limited", err)
 	}
 	if *checks != 5 {
@@ -100,8 +100,8 @@ func TestOnlyASuccessfulSignInMakesAnAddressKnown(t *testing.T) {
 	svc, st, clk := newService(t)
 	withTOTP(t, st)
 	wrong, noCode := from("203.0.113.9"), from("203.0.113.10")
-	_, _ = loginFrom(svc, wrong, "guess")
-	if _, err := loginFrom(svc, noCode, "correct horse"); !errors.Is(err, auth.ErrSecondFactorRequired) {
+	_, _ = loginFrom(wrong, svc, "guess")
+	if _, err := loginFrom(noCode, svc, "correct horse"); !errors.Is(err, auth.ErrSecondFactorRequired) {
 		t.Fatalf("right password without a code: err = %v", err)
 	}
 	spendCeiling(t, svc, "alice")
@@ -121,7 +121,7 @@ func TestVerifySuccessMakesTheAddressKnown(t *testing.T) {
 		t.Fatal(err)
 	}
 	spendCeiling(t, svc, "alice")
-	if _, err := loginFrom(svc, home, "correct horse"); err != nil {
+	if _, err := loginFrom(home, svc, "correct horse"); err != nil {
 		t.Fatalf("login from an address whose re-check passed: %v", err)
 	}
 }
@@ -135,7 +135,7 @@ func TestKnownAddressIsPerAccount(t *testing.T) {
 		t.Fatal(err)
 	}
 	shared := from("203.0.113.9")
-	if _, err := loginFrom(svc, shared, "correct horse"); err != nil {
+	if _, err := loginFrom(shared, svc, "correct horse"); err != nil {
 		t.Fatal(err)
 	}
 	spendCeiling(t, svc, "bob")
@@ -148,11 +148,11 @@ func TestKnownAddressIsPerAccount(t *testing.T) {
 // remembered as a known address.
 func TestLocalClientIsNeverKnown(t *testing.T) {
 	svc, _, _ := newService(t)
-	if _, err := loginFrom(svc, ctx, "correct horse"); err != nil {
+	if _, err := loginFrom(ctx, svc, "correct horse"); err != nil {
 		t.Fatal(err)
 	}
 	spendCeiling(t, svc, "alice")
-	if _, err := loginFrom(svc, ctx, "correct horse"); !errors.Is(err, auth.ErrRateLimited) {
+	if _, err := loginFrom(ctx, svc, "correct horse"); !errors.Is(err, auth.ErrRateLimited) {
 		t.Fatalf("login without an address: err = %v, want rate limited", err)
 	}
 }
@@ -161,7 +161,7 @@ func TestLocalClientIsNeverKnown(t *testing.T) {
 // addr carrying that device's session.
 func withDevice(t *testing.T, svc *auth.Service, addr string) (context.Context, auth.Session) {
 	t.Helper()
-	res, err := loginFrom(svc, from("192.0.2.77"), "correct horse")
+	res, err := loginFrom(from("192.0.2.77"), svc, "correct horse")
 	if err != nil {
 		t.Fatal(err)
 	}
