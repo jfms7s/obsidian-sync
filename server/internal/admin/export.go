@@ -543,8 +543,13 @@ func exportPrune(root string, keep int, d Deps) error {
 		at   time.Time
 	}
 	var exports []found
+	var leftovers []string
 	for _, e := range entries {
 		if !e.IsDir() {
+			continue
+		}
+		if strings.HasPrefix(e.Name(), pruningPrefix) {
+			leftovers = append(leftovers, e.Name())
 			continue
 		}
 		b, err := os.ReadFile(filepath.Join(root, e.Name(), manifestName))
@@ -561,16 +566,42 @@ func exportPrune(root string, keep int, d Deps) error {
 		}
 		exports = append(exports, found{e.Name(), at})
 	}
+	for _, name := range leftovers {
+		if err := os.RemoveAll(filepath.Join(root, name)); err != nil {
+			return fmt.Errorf("remove %s, left by an earlier prune: %w", name, err)
+		}
+		fmt.Fprintf(d.Stdout, "removed %s (left by an earlier prune)\n", name)
+	}
 	sort.Slice(exports, func(i, j int) bool { return exports[i].at.After(exports[j].at) })
 	removed := 0
 	for _, e := range exports[min(keep, len(exports)):] {
-		if err := os.RemoveAll(filepath.Join(root, e.name)); err != nil {
-			return fmt.Errorf("remove export %s: %w", e.name, err)
+		if err := removeExport(root, e.name); err != nil {
+			return err
 		}
 		fmt.Fprintf(d.Stdout, "removed %s (exported %s)\n", e.name, e.at.Format(time.RFC3339))
 		removed++
 	}
 	fmt.Fprintf(d.Stdout, "removed %s, kept %d\n", plural(removed, "export"), len(exports)-removed)
+	return nil
+}
+
+// pruningPrefix marks an export a prune has started to remove. Prune moves
+// the export to this name before deleting anything in it, so a removal that
+// fails part-way never leaves a gutted folder under the export's own name;
+// the next prune deletes whatever is left under this name.
+const pruningPrefix = ".pruning-"
+
+// removeExport deletes root/name. The rename comes first because it needs
+// the same write permission on root as the final unlink: where root refuses
+// it, the export is left whole rather than emptied and left in place.
+func removeExport(root, name string) error {
+	tomb := pruningPrefix + name
+	if err := os.Rename(filepath.Join(root, name), filepath.Join(root, tomb)); err != nil {
+		return fmt.Errorf("remove export %s: %w", name, err)
+	}
+	if err := os.RemoveAll(filepath.Join(root, tomb)); err != nil {
+		return fmt.Errorf("remove export %s: what is left of it is in %s, which the next prune removes: %w", name, tomb, err)
+	}
 	return nil
 }
 

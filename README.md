@@ -96,7 +96,7 @@ Put a reverse proxy with TLS in front of it (the compose example's `Caddyfile` i
 | `admin maintenance run [--as-of TIME]` | Runs one pass of history pruning, trash purge and chunk cleanup now, or as if the time were `TIME` (RFC 3339, e.g. `2027-01-31T00:00:00Z`). The server runs the same pass every `OBSYNC_JOBS_INTERVAL_MINUTES` under a lease; while its pass (or an export) runs, this one is refused and says until when the lease holds. It also removes stale blob temp files, but leaves the daily sweep for orphaned blob files to the server (see [Orphaned blob files](#orphaned-blob-files)) |
 | `admin user delete --username NAME --yes` | Deletes the account with all its vaults and their history. Without `--yes` it only says what it would delete. It cannot be undone |
 | `admin export --out DIR [--copy] [--wait 2m]` | Writes a backup the server can start from, while the server runs (see [Backups](#backups)) |
-| `admin export --prune DIR --keep N` | Removes all but the newest `N` exports in `DIR` (only folders with a `MANIFEST.json`) |
+| `admin export --prune DIR --keep N` | Removes all but the newest `N` exports in `DIR` (only folders with a `MANIFEST.json`). Each is renamed to `.pruning-NAME` before it is deleted, so a removal that fails part-way never leaves a gutted export under its own name; the next prune removes any `.pruning-*` folder it finds |
 
 #### Backups
 
