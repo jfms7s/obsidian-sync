@@ -179,7 +179,7 @@ export async function run(argv: string[], io: Io): Promise<number> {
 }
 
 /** Errors whose message is written for the person at the terminal. */
-const SHOWN_AS_IS = [CliError, StateLockedError, StateFileError, InsecureServerUrlError, NoTerminalError];
+const SHOWN_AS_IS = [CliError, StateLockedError, StateFileError, InsecureServerUrlError, NoTerminalError, EmptySecretError];
 
 function describe(err: unknown): string {
   if (SHOWN_AS_IS.some((type) => err instanceof type)) return (err as Error).message;
@@ -342,7 +342,7 @@ function nonBlankCode(v: Values[string], flag: string): string {
 function loginFailure(err: unknown, sentCode: boolean): unknown {
   if (!(err instanceof ApiError)) return err;
   if (err.code === ErrorCode.SECOND_FACTOR_REQUIRED) {
-    return new CliError('two-step sign-in is on for this account: run obsync-cli login again with --totp CODE (the code from your authenticator app, or a recovery code)');
+    return new CliError('two-step sign-in is on for this account: run obsync-cli login again with --totp CODE (the code from your authenticator app), or --totp-fd N for a recovery code, so it is not in your shell history');
   }
   if (err.code === ErrorCode.UNAUTHORIZED || err.code === ErrorCode.WRONG_PASSWORD) {
     return new CliError(sentCode ? 'wrong username, password or code' : 'wrong username or password');
