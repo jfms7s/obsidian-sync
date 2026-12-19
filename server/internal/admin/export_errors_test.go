@@ -350,11 +350,77 @@ func TestExportPruneErrors(t *testing.T) {
 	if left := strings.Join(dirNames(root), ","); left != "new,old" {
 		t.Fatalf("left = %s", left)
 	}
-	// Current behaviour: the removal empties old (its MANIFEST.json and blobs/
-	// go) before failing on old itself, leaving a husk later prunes no longer
-	// see as an export.
-	if left := dirNames(filepath.Join(root, "old")); len(left) > 0 {
-		t.Fatalf("old still holds %v, want an empty husk", left)
+	// The export is moved aside before anything in it is deleted, and that
+	// move needs the same write permission on root as the final unlink: a
+	// refused prune leaves old whole, still an export the next prune sees.
+	readManifest(t, filepath.Join(root, "old"))
+	if left := strings.Join(dirNames(filepath.Join(root, "old")), ","); left != "MANIFEST.json,blobs" {
+		t.Fatalf("old holds %s, want it whole", left)
 	}
 	readManifest(t, filepath.Join(root, "new"))
+}
+
+// A prune that fails part-way through deleting an export leaves what is left
+// under a name that says so; the next prune removes it and says so.
+func TestExportPruneFinishesAnEarlierFailedRemoval(t *testing.T) {
+	skipIfRoot(t)
+	e := newExportEnv(t)
+	d, stdout := e.deps()
+	root := t.TempDir()
+	writeExport(t, root, "old", createdAt("2026-10-09T03:00:00Z"))
+	writeExport(t, root, "new", createdAt("2026-10-11T03:00:00Z"))
+	// Something in a read-only blobs/: old can be renamed, but not emptied.
+	writeExport(t, filepath.Join(root, "old", "blobs"), "b1", "x")
+	unlock := lockDirUntil(t, filepath.Join(root, "old", "blobs"), filepath.Join(root, ".pruning-old", "blobs"))
+
+	err := admin.Run(ctx, []string{"export", "--prune", root, "--keep", "1"}, d)
+	wantErr(t, err, fs.ErrPermission, "remove export old", "what is left of it is in .pruning-old")
+	if left := strings.Join(dirNames(root), ","); left != ".pruning-old,new" {
+		t.Fatalf("left = %s, want old moved aside", left)
+	}
+
+	unlock()
+	stdout.Reset()
+	if err := admin.Run(ctx, []string{"export", "--prune", root, "--keep", "1"}, d); err != nil {
+		t.Fatal(err)
+	}
+	if left := strings.Join(dirNames(root), ","); left != "new" {
+		t.Fatalf("left = %s, want only the newest export", left)
+	}
+	wantOutput(t, stdout.String(), "removed .pruning-old (left by an earlier prune)", "removed 0 exports, kept 1")
+	readManifest(t, filepath.Join(root, "new"))
+}
+
+// lockDirUntil makes dir read-only. It gives the write bits back to dir, or
+// to moved (where a rename may have taken dir), when the returned func is
+// called or the test ends.
+func lockDirUntil(t *testing.T, dir, moved string) func() {
+	t.Helper()
+	info, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, info.Mode().Perm()&^0o222); err != nil {
+		t.Fatal(err)
+	}
+	unlock := func() {
+		for _, p := range []string{dir, moved} {
+			_ = os.Chmod(p, info.Mode().Perm())
+		}
+	}
+	t.Cleanup(unlock)
+	return unlock
+}
+
+// wantErr fails unless err wraps target and its message says each of says.
+func wantErr(t *testing.T, err, target error, says ...string) {
+	t.Helper()
+	if !errors.Is(err, target) {
+		t.Fatalf("err = %v, want %v", err, target)
+	}
+	for _, s := range says {
+		if !strings.Contains(err.Error(), s) {
+			t.Errorf("err = %v, does not say %q", err, s)
+		}
+	}
 }
