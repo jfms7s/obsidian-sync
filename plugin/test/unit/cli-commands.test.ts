@@ -163,6 +163,7 @@ describe('obsync-cli login', () => {
     const a = io();
     expect(await run(args, a.io)).toBe(1);
     expect(a.r.log).toMatch(/error: two-step sign-in is on for this account: run obsync-cli login again with --totp CODE/);
+    expect(a.r.log).toMatch(/--totp-fd N for a recovery code/);
     for (const code of [ErrorCode.UNAUTHORIZED, ErrorCode.WRONG_PASSWORD]) {
       fakes.login.mockRejectedValueOnce(new ApiError(code, 'nope', 401));
       const b = io();
@@ -467,6 +468,10 @@ describe('obsync-cli error reporting', () => {
     const noTty = await failWith(new NoTerminalError('the password', '--password-fd'));
     expect(noTty.code).toBe(1);
     expect(noTty.log).toMatch(/error: the password must be typed at a terminal/);
+    const empty = await failWith(new EmptySecretError(3));
+    expect(empty.code).toBe(1);
+    expect(empty.log).toMatch(/error: file descriptor 3 gave an empty line/);
+    expect(empty.log).not.toMatch(/\n\s+at /);
   });
 
   it('tells a refused device to log out and in again, with exit code 2', async () => {
