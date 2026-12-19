@@ -532,39 +532,12 @@ func writeManifest(out string, m Manifest) error {
 
 // exportPrune removes all but the keep newest exports in root. Only
 // directories holding a readable MANIFEST.json count as exports; anything
-// else in root is left alone.
+// else in root is left alone, except what an earlier prune left under
+// pruningPrefix, which is removed first.
 func exportPrune(root string, keep int, d Deps) error {
-	entries, err := os.ReadDir(root)
+	exports, leftovers, err := scanPruneRoot(root)
 	if err != nil {
-		return fmt.Errorf("read %s: %w", root, err)
-	}
-	type found struct {
-		name string
-		at   time.Time
-	}
-	var exports []found
-	var leftovers []string
-	for _, e := range entries {
-		if !e.IsDir() {
-			continue
-		}
-		if strings.HasPrefix(e.Name(), pruningPrefix) {
-			leftovers = append(leftovers, e.Name())
-			continue
-		}
-		b, err := os.ReadFile(filepath.Join(root, e.Name(), manifestName))
-		if err != nil {
-			continue
-		}
-		var m Manifest
-		if json.Unmarshal(b, &m) != nil {
-			continue
-		}
-		at, err := time.Parse(time.RFC3339, m.CreatedAt)
-		if err != nil {
-			continue
-		}
-		exports = append(exports, found{e.Name(), at})
+		return err
 	}
 	for _, name := range leftovers {
 		if err := os.RemoveAll(filepath.Join(root, name)); err != nil {
@@ -583,6 +556,47 @@ func exportPrune(root string, keep int, d Deps) error {
 	}
 	fmt.Fprintf(d.Stdout, "removed %s, kept %d\n", plural(removed, "export"), len(exports)-removed)
 	return nil
+}
+
+// foundExport is an export in a prune's root, with when it was made.
+type foundExport struct {
+	name string
+	at   time.Time
+}
+
+// scanPruneRoot lists root's exports and the leftovers of earlier prunes.
+func scanPruneRoot(root string) (exports []foundExport, leftovers []string, err error) {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return nil, nil, fmt.Errorf("read %s: %w", root, err)
+	}
+	for _, e := range entries {
+		switch {
+		case !e.IsDir():
+		case strings.HasPrefix(e.Name(), pruningPrefix):
+			leftovers = append(leftovers, e.Name())
+		default:
+			if at, ok := exportCreatedAt(filepath.Join(root, e.Name())); ok {
+				exports = append(exports, foundExport{e.Name(), at})
+			}
+		}
+	}
+	return exports, leftovers, nil
+}
+
+// exportCreatedAt is when the export in dir was made, from its manifest;
+// false when dir has no readable, dated manifest and so is not an export.
+func exportCreatedAt(dir string) (time.Time, bool) {
+	b, err := os.ReadFile(filepath.Join(dir, manifestName))
+	if err != nil {
+		return time.Time{}, false
+	}
+	var m Manifest
+	if json.Unmarshal(b, &m) != nil {
+		return time.Time{}, false
+	}
+	at, err := time.Parse(time.RFC3339, m.CreatedAt)
+	return at, err == nil
 }
 
 // pruningPrefix marks an export a prune has started to remove. Prune moves
