@@ -350,11 +350,60 @@ func TestExportPruneErrors(t *testing.T) {
 	if left := strings.Join(dirNames(root), ","); left != "new,old" {
 		t.Fatalf("left = %s", left)
 	}
-	// Current behaviour: the removal empties old (its MANIFEST.json and blobs/
-	// go) before failing on old itself, leaving a husk later prunes no longer
-	// see as an export.
-	if left := dirNames(filepath.Join(root, "old")); len(left) > 0 {
-		t.Fatalf("old still holds %v, want an empty husk", left)
+	// The export is moved aside before anything in it is deleted, and that
+	// move needs the same write permission on root as the final unlink: a
+	// refused prune leaves old whole, still an export the next prune sees.
+	readManifest(t, filepath.Join(root, "old"))
+	if left := strings.Join(dirNames(filepath.Join(root, "old")), ","); left != "MANIFEST.json,blobs" {
+		t.Fatalf("old holds %s, want it whole", left)
 	}
+	readManifest(t, filepath.Join(root, "new"))
+}
+
+// A prune that fails part-way through deleting an export leaves what is left
+// under a name that says so; the next prune removes it and says so.
+func TestExportPruneFinishesAnEarlierFailedRemoval(t *testing.T) {
+	skipIfRoot(t)
+	e := newExportEnv(t)
+	d, stdout := e.deps()
+	root := t.TempDir()
+	writeExport(t, root, "old", createdAt("2026-10-09T03:00:00Z"))
+	writeExport(t, root, "new", createdAt("2026-10-11T03:00:00Z"))
+	blobs := filepath.Join(root, "old", "blobs")
+	if err := os.WriteFile(filepath.Join(blobs, "b1"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(blobs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(blobs, info.Mode().Perm()&^0o222); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		for _, dir := range []string{blobs, filepath.Join(root, ".pruning-old", "blobs")} {
+			_ = os.Chmod(dir, info.Mode().Perm())
+		}
+	})
+
+	err = admin.Run(ctx, []string{"export", "--prune", root, "--keep", "1"}, d)
+	if err == nil || !strings.Contains(err.Error(), "remove export old") || !strings.Contains(err.Error(), ".pruning-old") || !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("err = %v, want the failed removal and where what is left of it is", err)
+	}
+	if left := strings.Join(dirNames(root), ","); left != ".pruning-old,new" {
+		t.Fatalf("left = %s, want old moved aside", left)
+	}
+
+	if err := os.Chmod(filepath.Join(root, ".pruning-old", "blobs"), info.Mode().Perm()); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	if err := admin.Run(ctx, []string{"export", "--prune", root, "--keep", "1"}, d); err != nil {
+		t.Fatal(err)
+	}
+	if left := strings.Join(dirNames(root), ","); left != "new" {
+		t.Fatalf("left = %s, want only the newest export", left)
+	}
+	wantOutput(t, stdout.String(), "removed .pruning-old (left by an earlier prune)", "removed 0 exports, kept 1")
 	readManifest(t, filepath.Join(root, "new"))
 }
