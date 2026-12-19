@@ -14,7 +14,7 @@ import { CliError, EXIT_ERROR, EXIT_NEEDS_SETUP, EXIT_OK } from './exit';
 import { acquireLock, lockHolder, StateLockedError } from './lock';
 import type { Logger } from './log';
 import { ONLY_SETTING, parseOnlyFolders } from './only';
-import { NoTerminalError, secret } from './prompt';
+import { EmptySecretError, NoTerminalError, secret } from './prompt';
 import { PersistentState, SNAPSHOT_FILE, StateFileError } from './state';
 import { readStatus, STATUS_FILE } from './status';
 
@@ -26,12 +26,13 @@ export const USAGE = `obsync-cli ${VERSION}: sync an Obsidian vault folder with 
 Usage: obsync-cli <command> [options]
 
 Commands:
-  login   --server URL --username NAME [--device-name NAME] [--password-fd N] [--totp CODE]
+  login   --server URL --username NAME [--device-name NAME] [--password-fd N] [--totp CODE | --totp-fd N]
           Log this machine in as a new device. The password is read from the
           terminal, or from file descriptor N; never from an argument. With
           two-step sign-in on, --totp gives the code from the authenticator
-          app (or a recovery code); it is needed only at login, and the
-          server accepts each code once.
+          app; it is needed only at login, and the server accepts each code
+          once. Give a recovery code with --totp-fd N instead: it stays valid
+          until used, and an argument is visible to every user on the machine.
   unlock  [--recovery] [--passphrase-fd N]
           Unlock the account's encryption keys with the passphrase (or, with
           --recovery, the 24 recovery words). Set the keys up in Obsidian first.
@@ -84,7 +85,7 @@ const GLOBAL = {
 } as const;
 
 const COMMANDS = {
-  login: { server: { type: 'string' }, username: { type: 'string' }, 'device-name': { type: 'string' }, 'password-fd': { type: 'string' }, totp: { type: 'string' } },
+  login: { server: { type: 'string' }, username: { type: 'string' }, 'device-name': { type: 'string' }, 'password-fd': { type: 'string' }, totp: { type: 'string' }, 'totp-fd': { type: 'string' } },
   unlock: { recovery: { type: 'boolean' }, 'passphrase-fd': { type: 'string' } },
   vaults: { choose: { type: 'string' } },
   sync: { 'vault-dir': { type: 'string' }, once: { type: 'boolean' }, init: { type: 'boolean' }, only: { type: 'string', multiple: true }, 'config-dir': { type: 'string' }, 'no-trash': { type: 'boolean' } },
@@ -178,7 +179,7 @@ export async function run(argv: string[], io: Io): Promise<number> {
 }
 
 /** Errors whose message is written for the person at the terminal. */
-const SHOWN_AS_IS = [CliError, StateLockedError, StateFileError, InsecureServerUrlError, NoTerminalError];
+const SHOWN_AS_IS = [CliError, StateLockedError, StateFileError, InsecureServerUrlError, NoTerminalError, EmptySecretError];
 
 function describe(err: unknown): string {
   if (SHOWN_AS_IS.some((type) => err instanceof type)) return (err as Error).message;
@@ -294,8 +295,9 @@ async function login(ps: PersistentState, values: Values, io: Io, log: Logger): 
   const server = required(values, 'server');
   const username = required(values, 'username');
   const deviceName = typeof values['device-name'] === 'string' ? values['device-name'] : `obsync-cli on ${hostname()}`;
-  const totpCode = secondFactor(values);
-  const password = await secret(fd(values, 'password-fd'), `Password for ${username}: `, 'the password', '--password-fd');
+  const passwordFd = fd(values, 'password-fd');
+  const totpCode = await secondFactor(values, passwordFd);
+  const password = await secret(passwordFd, `Password for ${username}: `, 'the password', '--password-fd');
   let session;
   try {
     session = await account.login(ps.state, server, username, password, deviceName, `cli-${process.platform}`, { ...deps(io), ...(totpCode ? { totpCode } : {}) });
@@ -310,11 +312,29 @@ async function login(ps: PersistentState, values: Values, io: Io, log: Logger): 
   return EXIT_OK;
 }
 
-/** --totp: the second factor, or '' when not given. Given but blank is a mistake, refused before the server spends an attempt. */
-function secondFactor(values: Values): string {
-  const v = values.totp;
+/**
+ * --totp or --totp-fd: the second factor, or '' when neither is given. Given but blank is a mistake,
+ * refused before the password is read or the server spends an attempt.
+ */
+async function secondFactor(values: Values, passwordFd: number | undefined): Promise<string> {
+  const codeFd = fd(values, 'totp-fd');
+  if (codeFd === undefined) return nonBlankCode(values.totp, '--totp');
+  if (values.totp !== undefined) throw new CliError('--totp and --totp-fd: give the code one way');
+  if (codeFd === passwordFd) throw new CliError('--password-fd and --totp-fd name the same file descriptor: give each its own');
+  // The password prompt reads the terminal on fd 0; reading it here first would wait, unprompted, for its end.
+  if (codeFd === 0 && passwordFd === undefined) throw new CliError('--totp-fd 0 is the terminal the password is typed at: give the password with --password-fd, or the code on another file descriptor');
+  let v = '';
+  try {
+    v = await secret(codeFd, 'Code: ', 'the code', '--totp-fd');
+  } catch (err) {
+    if (!(err instanceof EmptySecretError)) throw err;
+  }
+  return nonBlankCode(v, '--totp-fd');
+}
+
+function nonBlankCode(v: Values[string], flag: string): string {
   if (v === undefined) return '';
-  if (typeof v !== 'string' || v.trim() === '') throw new CliError('--totp needs the code from your authenticator app, or a recovery code');
+  if (typeof v !== 'string' || v.trim() === '') throw new CliError(`${flag} needs the code from your authenticator app, or a recovery code`);
   return v.trim();
 }
 
@@ -322,7 +342,7 @@ function secondFactor(values: Values): string {
 function loginFailure(err: unknown, sentCode: boolean): unknown {
   if (!(err instanceof ApiError)) return err;
   if (err.code === ErrorCode.SECOND_FACTOR_REQUIRED) {
-    return new CliError('two-step sign-in is on for this account: run obsync-cli login again with --totp CODE (the code from your authenticator app, or a recovery code)');
+    return new CliError('two-step sign-in is on for this account: run obsync-cli login again with --totp CODE (the code from your authenticator app), or --totp-fd N for a recovery code, so it is not in your shell history');
   }
   if (err.code === ErrorCode.UNAUTHORIZED || err.code === ErrorCode.WRONG_PASSWORD) {
     return new CliError(sentCode ? 'wrong username, password or code' : 'wrong username or password');
