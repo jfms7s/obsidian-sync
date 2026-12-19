@@ -42,7 +42,7 @@ import {
 import { streamLogger } from '../../cli/log';
 import { VAULT_DIR_SETTING } from '../../cli/daemon';
 import { run, type Io } from '../../cli/main';
-import { NoTerminalError } from '../../cli/prompt';
+import { EmptySecretError, NoTerminalError } from '../../cli/prompt';
 import { PersistentState } from '../../cli/state';
 import type { Session } from '../../src/state/store';
 
@@ -175,6 +175,57 @@ describe('obsync-cli login', () => {
     const c = io();
     expect(await run([...args, '--totp', '123456'], c.io)).toBe(1);
     expect(c.r.log).toMatch(/the server said: too many attempts/);
+  });
+
+  it('reads the code from --totp-fd, trimmed, and sends it as the second factor', async () => {
+    const dir = await temp();
+    fakes.login.mockReset().mockResolvedValue(SESSION);
+    fakes.keyStatus.mockResolvedValue('unlocked');
+    fakes.secret.mockImplementation(async (fd: number) => (fd === 4 ? ' 123456 ' : 'the-password'));
+    const a = io();
+    expect(await run(['login', '--server', 'https://s', '--username', 'x', '--password-fd', '3', '--totp-fd', '4', '--state-dir', dir], a.io)).toBe(0);
+    expect(fakes.secret).toHaveBeenCalledWith(4, expect.any(String), 'the code', '--totp-fd');
+    expect(fakes.login.mock.calls.at(-1)![3]).toBe('the-password');
+    expect(fakes.login.mock.calls.at(-1)![6]).toEqual({ totpCode: '123456' });
+  });
+
+  it('refuses --totp with --totp-fd, a shared fd, and fd 0 while the password is typed, before reading anything', async () => {
+    const dir = await temp();
+    const base = ['login', '--server', 'https://s', '--username', 'x', '--state-dir', dir];
+    fakes.secret.mockClear();
+    fakes.login.mockClear();
+    for (const [extra, msg] of [
+      [['--totp', '123456', '--totp-fd', '4'], /--totp and --totp-fd: give the code one way/],
+      [['--password-fd', '3', '--totp-fd', '3'], /--password-fd and --totp-fd name the same file descriptor/],
+      [['--password-fd', '3', '--totp-fd', '03'], /--password-fd and --totp-fd name the same file descriptor/],
+      [['--totp-fd', '0'], /--totp-fd 0 is the terminal the password is typed at/],
+      [['--totp-fd', 'x'], /--totp-fd takes a file descriptor number/],
+    ] as const) {
+      const a = io();
+      expect(await run([...base, ...extra], a.io)).toBe(1);
+      expect(a.r.log).toMatch(msg);
+    }
+    expect(fakes.secret).not.toHaveBeenCalled();
+    expect(fakes.login).not.toHaveBeenCalled();
+  });
+
+  it('refuses a blank code from --totp-fd as it refuses a blank --totp, before reading the password', async () => {
+    const dir = await temp();
+    fakes.login.mockClear();
+    for (const blank of [' ', '\t']) {
+      fakes.secret.mockReset();
+      fakes.secret.mockResolvedValueOnce(blank);
+      const a = io();
+      expect(await run(['login', '--server', 'https://s', '--username', 'x', '--password-fd', '3', '--totp-fd', '4', '--state-dir', dir], a.io)).toBe(1);
+      expect(a.r.log).toMatch(/--totp-fd needs the code from your authenticator app, or a recovery code/);
+      expect(fakes.secret).toHaveBeenCalledTimes(1);
+    }
+    fakes.secret.mockReset();
+    fakes.secret.mockRejectedValueOnce(new EmptySecretError(4));
+    const b = io();
+    expect(await run(['login', '--server', 'https://s', '--username', 'x', '--password-fd', '3', '--totp-fd', '4', '--state-dir', dir], b.io)).toBe(1);
+    expect(b.r.log).toMatch(/--totp-fd needs the code/);
+    expect(fakes.login).not.toHaveBeenCalled();
   });
 });
 

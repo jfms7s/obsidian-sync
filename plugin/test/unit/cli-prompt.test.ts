@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { NoTerminalError, secret } from '../../cli/prompt';
+import { EmptySecretError, NoTerminalError, secret } from '../../cli/prompt';
 
 class FakeStdin extends EventEmitter {
   isTTY = true;
@@ -141,5 +141,9 @@ describe('secret from a file descriptor', () => {
 
   it('refuses an empty file', withFile('', async (fd) => {
     await expect(secret(fd, 'Q: ', 'x', '--f')).rejects.toThrow('gave an empty line');
+  }));
+
+  it('refuses an empty line with an EmptySecretError, so a caller can say which flag was blank', withFile('\n', async (fd) => {
+    await expect(secret(fd, 'Q: ', 'x', '--f')).rejects.toBeInstanceOf(EmptySecretError);
   }));
 });

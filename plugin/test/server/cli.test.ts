@@ -33,26 +33,28 @@ interface Result {
   err: string;
 }
 
-/** Starts the CLI; secret (if given) is written to its file descriptor 3. */
-function start(args: string[], secret?: string): { child: ChildProcess; done: Promise<Result> } {
+/** Starts the CLI; secret (if given) is written to its file descriptor 3, and fd4 (if given) to its file descriptor 4. */
+function start(args: string[], secret?: string, fd4?: string): { child: ChildProcess; done: Promise<Result> } {
   const env = { ...process.env, XDG_STATE_HOME: join(work, 'xdg'), OBSYNC_CLI_HEARTBEAT_CHECK_MS: '200' };
-  const child = spawn(process.execPath, [bundle, ...args], { stdio: ['ignore', 'pipe', 'pipe', 'pipe'], env });
+  const child = spawn(process.execPath, [bundle, ...args], { stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe'], env });
   let out = '';
   let err = '';
   child.stdout!.on('data', (d: Buffer) => (out += d.toString()));
   child.stderr!.on('data', (d: Buffer) => (err += d.toString()));
-  const fd3 = child.stdio[3] as NodeJS.WritableStream;
-  // A CLI that refuses its arguments exits without reading fd 3; the write then fails with EPIPE or ECONNRESET.
-  fd3.on('error', (e: NodeJS.ErrnoException) => {
-    if (e.code !== 'EPIPE' && e.code !== 'ECONNRESET') throw e;
-  });
-  if (secret !== undefined) fd3.end(`${secret}\n`);
-  else fd3.end();
+  for (const [n, text] of [[3, secret], [4, fd4]] as const) {
+    const fd = child.stdio[n] as NodeJS.WritableStream;
+    // A CLI that refuses its arguments exits without reading the fd; the write then fails with EPIPE or ECONNRESET.
+    fd.on('error', (e: NodeJS.ErrnoException) => {
+      if (e.code !== 'EPIPE' && e.code !== 'ECONNRESET') throw e;
+    });
+    if (text !== undefined) fd.end(`${text}\n`);
+    else fd.end();
+  }
   const done = new Promise<Result>((resolve) => child.on('close', (code) => resolve({ code, out, err })));
   return { child, done };
 }
 
-const cli = (args: string[], secret?: string) => start(args, secret).done;
+const cli = (args: string[], secret?: string, fd4?: string) => start(args, secret, fd4).done;
 
 async function until(what: string, check: () => Promise<boolean>, ms = 20_000): Promise<void> {
   const end = Date.now() + ms;
@@ -424,10 +426,11 @@ describe('obsync-cli login with two-step sign-in on', () => {
   let a: SimClient;
   let user: User;
   let secret: string;
+  let recovery: string[];
   let d: string;
   const N = ['--name', 'totp'];
-  const login = (extra: string[]) =>
-    cli(['login', '--server', srv.url, '--username', user.username, '--device-name', 'PC', '--password-fd', '3', ...extra, ...N], user.password);
+  const login = (extra: string[], fd4?: string) =>
+    cli(['login', '--server', srv.url, '--username', user.username, '--device-name', 'PC', '--password-fd', '3', ...extra, ...N], user.password, fd4);
 
   beforeAll(async () => {
     user = await newUser(srv);
@@ -437,7 +440,7 @@ describe('obsync-cli login with two-step sign-in on', () => {
     await a.engine.runCycle();
     const setup = await a.api.totpBegin(user.password);
     secret = setup.secret;
-    await a.api.totpConfirm(totpCode(secret));
+    recovery = await a.api.totpConfirm(totpCode(secret));
     d = join(work, 'totp-vault');
     await mkdir(d);
   });
@@ -457,6 +460,26 @@ describe('obsync-cli login with two-step sign-in on', () => {
     const empty = await login(['--totp', ' ']);
     expect(empty.code).toBe(1);
     expect(empty.err).toMatch(/--totp needs the code/);
+  });
+
+  it('refuses a blank code on --totp-fd, and --totp together with --totp-fd, before asking the server', async () => {
+    const blank = await login(['--totp-fd', '4'], ' ');
+    expect(blank.code).toBe(1);
+    expect(blank.err).toMatch(/--totp-fd needs the code/);
+    const empty = await login(['--totp-fd', '4'], '');
+    expect(empty.code).toBe(1);
+    expect(empty.err).toMatch(/--totp-fd needs the code/);
+    const both = await login(['--totp', '123456', '--totp-fd', '4'], totpCode(secret));
+    expect(both.code).toBe(1);
+    expect(both.err).toMatch(/--totp and --totp-fd: give the code one way/);
+    expect((await cli(['status', ...N])).out).toMatch(/not logged in/);
+  });
+
+  it('logs in with a recovery code read from --totp-fd, so it is never in argv', async () => {
+    const r = await login(['--totp-fd', '4'], recovery[0]);
+    expect(r.code, r.err).toBe(0);
+    expect(r.err + r.out).not.toContain(recovery[0]);
+    expect((await cli(['logout', ...N])).code).toBe(0);
   });
 
   it('logs in with the code once, then syncs unattended with the device token', async () => {
