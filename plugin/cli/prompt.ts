@@ -1,4 +1,5 @@
-// Secrets (account password, encryption passphrase, recovery words) come
+// Secrets (account password, encryption passphrase, recovery words, a
+// two-step sign-in recovery code) come
 // from the terminal with echo off, or from a file descriptor the caller
 // opened (--password-fd 3 3<file); never from an argument, which every
 // user on the machine can read in the process list.
@@ -11,11 +12,19 @@ export class NoTerminalError extends Error {
   }
 }
 
+/** The fd gave nothing before its first line break. */
+export class EmptySecretError extends Error {
+  constructor(fd: number) {
+    super(`file descriptor ${fd} gave an empty line`);
+    this.name = 'EmptySecretError';
+  }
+}
+
 /** The first line of what can be read from fd (up to its end), without the line break. */
 function readSecretFd(fd: number): string {
   const text = readFileSync(fd, 'utf8');
   const line = text.split(/\r?\n/)[0] ?? '';
-  if (line === '') throw new Error(`file descriptor ${fd} gave an empty line`);
+  if (line === '') throw new EmptySecretError(fd);
   return line;
 }
 
