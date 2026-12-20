@@ -126,7 +126,7 @@ jobs:
           mkdir -p .quality
           cd server && go run golang.org/x/tools/cmd/deadcode@v0.52.0 -json ./... > ../.quality/deadcode-go.json
         continue-on-error: true
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
@@ -149,6 +149,6 @@ jobs:
           path: .quality
         continue-on-error: true
       - name: Code quality gate
-        uses: jfms7s/eng-metrics-lab/action@57f15dce9279b2d7c082883380d51f7b9eb723e4 # v0.5.0
+        uses: jfms7s/eng-metrics-lab/action@113dbb9824f7101fd4e28303169f4235d8993f2e # v0.6.0
         with:
           image: ghcr.io/jfms7s/quality-report:0.5.0@sha256:e71936c03ba63e7df2dc59178ce4cc351d95b58eecba936d5aaacb5ac4f93779
