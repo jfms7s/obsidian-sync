@@ -248,6 +248,10 @@ export class LocalState {
   async getCursorAnchor(): Promise<CursorAnchor | null> { return (await this.kvGet<CursorAnchor | null>('cursorAnchor')) ?? null; }
   setCursorAnchor(a: CursorAnchor | null): Promise<void> { return this.kvPut('cursorAnchor', a); }
 
+  /** The vault's seq when this device first pulled from it; undefined before that, and on devices linked before it was kept (sync/first-link.ts). */
+  getLinkSeq(): Promise<number | undefined> { return this.kvGet('linkSeq'); }
+  setLinkSeq(seq: number): Promise<void> { return this.kvPut('linkSeq', seq); }
+
   /** Moves the cursor and its anchor together, so a crash cannot leave an anchor for another seq. */
   async setCursorAndAnchor(seq: number, anchor: CursorAnchor | null): Promise<void> {
     await inTx(this.db, [KV], 'readwrite', async (t) => {
@@ -421,7 +425,8 @@ export class LocalState {
    * Forgets every synced version while keeping paths: after the server lost
    * history (restored from a backup), every local file is compared with the
    * server again instead of being trusted as synced. A deletion keeps the
-   * version it removed (deletedVersionId).
+   * version it removed (deletedVersionId). No file counts as older than this
+   * device's link any more: the server's seqs start again from the backup.
    */
   async forgetSyncedVersions(): Promise<void> {
     await inTx(this.db, [FILES, BASES, PENDING, KV], 'readwrite', async (t) => {
@@ -433,13 +438,14 @@ export class LocalState {
       await req(t.objectStore(PENDING).clear());
       await req(t.objectStore(KV).put(0, 'cursor'));
       await req(t.objectStore(KV).put(null, 'cursorAnchor'));
+      await req(t.objectStore(KV).put(0, 'linkSeq'));
     });
   }
 
   /**
    * Drops all sync state for the vault (switching vaults or logging out):
    * files, bases, pending commits, dirty paths, refusals, failures, the
-   * cursor, the deletion hold and the stored vault keys. The session, the user's keys, a
+   * cursor, the link seq, the deletion hold and the stored vault keys. The session, the user's keys, a
    * pending key setup, a pending vault creation, settings and the dirty
    * generation counter are kept.
    */
@@ -448,6 +454,7 @@ export class LocalState {
       for (const s of [FILES, BASES, PENDING, DIRTY, REFUSED, FAILURES]) await req(t.objectStore(s).clear());
       await req(t.objectStore(KV).delete('cursor'));
       await req(t.objectStore(KV).delete('cursorAnchor'));
+      await req(t.objectStore(KV).delete('linkSeq'));
       await req(t.objectStore(KV).delete('vault'));
       await req(t.objectStore(KV).delete('deletionHold'));
     });

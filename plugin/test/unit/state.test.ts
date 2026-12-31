@@ -101,6 +101,7 @@ describe('LocalState', () => {
     expect(await st.getBase('aa')).toBeUndefined();
     expect(await st.getCursor()).toBe(0);
     expect(await st.getCursorAnchor()).toBeNull();
+    expect(await st.getLinkSeq()).toBe(0);
   });
 
   it('keeps the version a deletion removed across reopening and a server rollback', async () => {
@@ -132,7 +133,9 @@ describe('LocalState', () => {
     await st.recordSynced(rec(), 'b');
     await st.markDirty('x.md');
     await st.setVault({ userId: 'u', vaultId: 'v', name: 'n', namingKey: new Uint8Array(32), epochKeys: [], currentEpoch: 1 });
+    await st.setLinkSeq(7);
     await st.resetVaultState();
+    expect(await st.getLinkSeq()).toBeUndefined();
     expect(await st.allFiles()).toEqual([]);
     expect(await st.dirtyEntries()).toEqual([]);
     expect(await st.getVault()).toBeUndefined();

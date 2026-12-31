@@ -52,6 +52,7 @@ describe('sync engine against the real server', () => {
 
   it('drops a pending commit that a newer remote version overtook instead of resending it', async () => {
     const [a, b] = await pair();
+    await settle([a, b]); // both linked before the note exists: else a's first sync leaves the name to b's text
     await a.adapter.write('n.md', text('from laptop\n'));
     await b.adapter.write('n.md', text('from phone\n'));
     b.net.loseNextResponse('POST', '/commit');

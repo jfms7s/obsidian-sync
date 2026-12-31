@@ -1,5 +1,5 @@
 // Pull: page through the change log from the cursor and apply
-// each file's newest version in the page. Also: noticing a server that was
+// each file's newest version, once. Also: noticing a server that was
 // restored from a backup.
 import { CHANGES_PAGE_SIZE, HEADS_PAGE_SIZE } from '../api/limits';
 import type { ChangesPage, RemoteHead, RemoteVersion } from '../api/types';
@@ -9,6 +9,7 @@ import { equalBytes, fromHex, toHex } from '../util/bytes';
 import { alreadyApplied, applyHead, ensureHeadApplied } from './apply';
 import { downloadContent } from './content';
 import { ServerRollbackError, type SyncContext } from './context';
+import { noteLinkSeq } from './first-link';
 
 interface PullResult {
   applied: number;
@@ -162,13 +163,14 @@ async function downloadableHash(ctx: SyncContext, v: RemoteVersion): Promise<Uin
 export async function pull(ctx: SyncContext, pageSize = CHANGES_PAGE_SIZE): Promise<PullResult> {
   const cursor = await ctx.state.getCursor();
   const anchor = await ctx.state.getCursorAnchor();
-  const progress: PullProgress = { cursor, anchor, checkAnchor: anchor !== null && anchor.seq === cursor && cursor > 0, applied: 0 };
+  const progress: PullProgress = { cursor, anchor, checkAnchor: anchor !== null && anchor.seq === cursor && cursor > 0, headSeqs: null, applied: 0 };
   for (;;) {
     const since = progress.checkAnchor ? progress.cursor - 1 : progress.cursor;
     const page = await ctx.api.changes(ctx.ring.vaultId, since, pageSize);
     // A synced version above the server's seq cannot exist on a server that
     // kept its history: the cursor alone misses this after a crash left it behind its records.
     if (page.vaultSeq < progress.cursor || (await ctx.state.maxFileSeq()) > page.vaultSeq) throw new ServerRollbackError(progress.cursor, page.vaultSeq);
+    await noteLinkSeq(ctx, cursor, page.vaultSeq);
     const versions = await versionsPastAnchor(ctx, page, progress);
     await applyPage(ctx, page, versions, progress);
     await advanceCursor(ctx, page, versions, progress);
@@ -178,11 +180,12 @@ export async function pull(ctx: SyncContext, pageSize = CHANGES_PAGE_SIZE): Prom
 
 type Anchor = NonNullable<Awaited<ReturnType<SyncContext['state']['getCursorAnchor']>>>;
 
-/** What pull has done so far: where its cursor and anchor are, whether the next page must show the anchor, and how many versions it applied. */
+/** What pull has done so far: where its cursor and anchor are, whether the next page must show the anchor, and how many versions it applied; and, once it spans pages, the seq of each file's head. */
 interface PullProgress {
   cursor: number;
   anchor: Anchor | null;
   checkAnchor: boolean;
+  headSeqs: ReadonlyMap<string, number> | null;
   applied: number;
 }
 
@@ -206,13 +209,29 @@ async function versionsPastAnchor(ctx: SyncContext, page: ChangesPage, progress:
   return page.versions;
 }
 
+/**
+ * The versions of a page worth applying. When the pull spans pages, a
+ * version below its file's head is left out: the head is on a later page
+ * (heads are never pruned), and applying each page's newest one would meet a
+ * local edit once per page, each time as a new conflict. This device's own
+ * pending commit stays, so it is adopted before a head built on it arrives.
+ */
+async function withoutSuperseded(ctx: SyncContext, page: ChangesPage, versions: RemoteVersion[], progress: PullProgress): Promise<RemoteVersion[]> {
+  if (page.more) progress.headSeqs ??= new Map((await remoteHeads(ctx)).map((h) => [toHex(h.fileId), h.seq]));
+  const { headSeqs } = progress;
+  if (!headSeqs) return versions;
+  const pending = new Set((await ctx.state.allPending()).map((p) => p.versionId));
+  return versions.filter((v) => v.seq >= (headSeqs.get(toHex(v.fileId)) ?? 0) || pending.has(toHex(v.versionId)));
+}
+
 /** Applies each file's newest version of the page, the vault's ignore file first. */
 async function applyPage(ctx: SyncContext, page: ChangesPage, versions: RemoteVersion[], progress: PullProgress): Promise<void> {
   // A seq names one version. A different synced version at the same seq
   // (this device's own commit, say, that it has not pulled yet) means the
   // server was restored from a backup and its new commits reused the seq.
   if (await seqReused(ctx, versions)) throw new ServerRollbackError(progress.cursor, page.vaultSeq);
-  const heads = await applyIgnoreFileFirst(ctx, newestPerFile(versions), versions, progress);
+  const current = await withoutSuperseded(ctx, page, versions, progress);
+  const heads = await applyIgnoreFileFirst(ctx, newestPerFile(current), versions, progress);
   const ahead = new Prefetch(ctx, heads);
   for (let i = 0; i < heads.length; i++) {
     await ahead.startFrom(i);

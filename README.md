@@ -198,7 +198,7 @@ Open **Settings → Obsync** and follow the steps:
 
 ### Add another device
 
-Sign in with the same account, **unlock** with the passphrase (or the recovery words), choose the vault and what not to sync on this device. An existing local copy of the vault on the new device is merged with the server's: files with the same name and different content are merged or kept side by side. For a clean start, begin with an empty vault folder.
+Sign in with the same account, **unlock** with the passphrase (or the recovery words), choose the vault and what not to sync on this device. The new device may already hold a copy of the vault (a git clone, a copied folder). A file that equals the server's, or an older version the server still keeps, is brought up to date, which includes deleting a file that was deleted in the vault since. For any other difference the server's version keeps the name and this device's is saved next to it as one conflict copy, so notes on your other devices do not change. For a clean start, begin with an empty vault folder.
 
 ### Using it
 
@@ -270,7 +270,7 @@ The password and the passphrase are typed with echo off. A script can pass them 
 
 If the account has two-step sign-in on, add `--totp CODE` with the current code from your authenticator app, or one of your recovery codes. Login is the only step that needs it: the device token it gets keeps working, so the service below runs with no code. An authenticator code expires within about a minute and the server accepts each code once, which is why it may be an argument; a recovery code stays valid until a login spends it, so if a login with one fails, it is left in your shell history. Without `--totp` such a login stops with a message asking for it, and a wrong code is answered as a wrong password is; both count against the login limit.
 
-The first `sync` of a folder needs `--init`. It ties this login to that folder, and every later run refuses any other folder, so a typo cannot upload the wrong one. As when you add a device in Obsidian, a folder that already holds the vault is merged with the server's copy; for a clean start, use an empty folder.
+The first `sync` of a folder needs `--init`. It ties this login to that folder, and every later run refuses any other folder, so a typo cannot upload the wrong one. As when you add a device in Obsidian, a folder that already holds the vault is brought up to date with the server's copy, with a conflict copy of each file that differs from every version the server keeps; for a clean start, use an empty folder.
 
 ### Run it as a service
 
@@ -346,7 +346,7 @@ Obsidian's plugin and the CLI on one folder would each take the other's writes f
 | "Cannot reach the server" | Check the address and your connection. The address must start with `https://` unless it is `localhost`. |
 | "That passphrase does not unlock the account keys" | The passphrase is case-sensitive. Use the 24 recovery words if you forgot it. |
 | "This device was removed from your account" | Sign in again (**Settings → Obsync**). The device list on a signed-in device shows and removes devices. |
-| A `(conflict …)` file appears | Two devices changed the same lines. Compare the two files, keep what you want, delete the copy. |
+| A `(conflict …)` file appears | Two devices changed the same lines, or a new device was linked with a different copy of the file. Compare the two files, keep what you want, delete the copy. |
 | A file keeps its old content on one device | Check **Ignored files** on that device, and the status bar for an error. **Sync now** compares everything with the server. |
 | Rate limit errors behind a proxy | Set `OBSYNC_TRUSTED_PROXIES` to the proxy's address, so clients are told apart. |
 
