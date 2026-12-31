@@ -214,14 +214,19 @@ async function versionsPastAnchor(ctx: SyncContext, page: ChangesPage, progress:
  * version below its file's head is left out: the head is on a later page
  * (heads are never pruned), and applying each page's newest one would meet a
  * local edit once per page, each time as a new conflict. This device's own
- * pending commit stays, so it is adopted before a head built on it arrives.
+ * pending commit stays, so it is adopted before a head built on it arrives,
+ * and so does every version of the vault's ignore file: a rule must be in
+ * place before a deletion of the files it protects.
  */
 async function withoutSuperseded(ctx: SyncContext, page: ChangesPage, versions: RemoteVersion[], progress: PullProgress): Promise<RemoteVersion[]> {
   if (page.more) progress.headSeqs ??= new Map((await remoteHeads(ctx)).map((h) => [toHex(h.fileId), h.seq]));
   const { headSeqs } = progress;
   if (!headSeqs) return versions;
   const pending = new Set((await ctx.state.allPending()).map((p) => p.versionId));
-  return versions.filter((v) => v.seq >= (headSeqs.get(toHex(v.fileId)) ?? 0) || pending.has(toHex(v.versionId)));
+  return versions.filter((v) => {
+    const fileId = toHex(v.fileId);
+    return fileId === ctx.vaultIgnoreFileId || v.seq >= (headSeqs.get(fileId) ?? 0) || pending.has(toHex(v.versionId));
+  });
 }
 
 /** Applies each file's newest version of the page, the vault's ignore file first. */

@@ -195,6 +195,22 @@ describe('a catch-up pull over several pages', () => {
     expect(files(d.adapter)[copies(d)[0]!]).toBe('v3\n');
   });
 
+  it('applies an ignore rule before the deletion it protects from, though a later page holds a newer .obsyncignore', async () => {
+    const user = await newUser(srv);
+    const b = await makeClient(srv, user, { name: 'Laptop', vault: 'create' });
+    await remoteCommit(b, '.obsyncignore', text('x/\n'));
+    await remoteCommit(b, 'Private/p.md', text('keep\n'));
+    await b.engine.runCycle();
+    await remoteCommit(b, '.obsyncignore', text('x/\nPrivate/\n'));
+    await remoteCommit(b, 'Private/p.md', null); // "Remove from server": devices that ignore it keep theirs
+    await remoteCommit(b, 'other.md', text('other\n'));
+    await remoteCommit(b, '.obsyncignore', text('x/\nPrivate/\ny/\n'));
+    const real = b.api.changes.bind(b.api);
+    b.api.changes = (vault, since) => real(vault, since, PAGE);
+    await b.engine.runCycle();
+    expect(files(b.adapter)).toMatchObject({ 'Private/p.md': 'keep\n', '.obsyncignore': 'x/\nPrivate/\ny/\n' });
+  });
+
   it('still adopts a landed pending commit that later pages overtook', async () => {
     const { a, y } = await landedPendingOvertakenTwice(srv);
     await pull(a.ctx, 1);
