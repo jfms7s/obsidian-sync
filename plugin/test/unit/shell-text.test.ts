@@ -129,6 +129,12 @@ describe('noticeFor', () => {
     const conflict = noticeFor({ type: 'conflict', path: 'a.md', conflictPath: 'a (conflict B 2026-01-01 0000).md' })!;
     expect(conflict.message).toContain('a.md');
     expect(conflict.message).toContain('a (conflict B 2026-01-01 0000).md');
+    expect(conflict.message).toContain('Your version was kept');
+  });
+
+  it('says the vault\'s version was kept when this device\'s moved to the copy', () => {
+    const e = { type: 'conflict', path: 'a.md', conflictPath: 'a (conflict B 2026-01-01 0000).md', localMoved: true } as const;
+    expect(noticeFor(e)!.message).toBe("Obsync: conflicting changes in a.md. The vault's version was kept and this device's saved as a (conflict B 2026-01-01 0000).md");
   });
 
   it('stays quiet about status changes, merges and remote changes', () => {

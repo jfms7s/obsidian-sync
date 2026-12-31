@@ -12,7 +12,8 @@ const TIMEOUT_MS = 8000;
 /** The notice to show for an event, or null for events that need none. */
 export function noticeFor(e: EngineEvent): NoticeView | null {
   if (e.type === 'conflict') {
-    return { message: `Obsync: conflicting changes in ${e.path}. Your version was kept and the other one saved as ${e.conflictPath}`, timeoutMs: TIMEOUT_MS * 2 };
+    const outcome = e.localMoved ? `The vault's version was kept and this device's saved as ${e.conflictPath}` : `Your version was kept and the other one saved as ${e.conflictPath}`;
+    return { message: `Obsync: conflicting changes in ${e.path}. ${outcome}`, timeoutMs: TIMEOUT_MS * 2 };
   }
   if (e.type !== 'notice') return null;
   // Typed as a full Record so a new NoticeCode fails to compile until it has words; a code from elsewhere still gets the fallback.

@@ -45,7 +45,8 @@ export type EngineEvent =
     /** For DELETIONS_HELD: how many deleted files are on hold; for IGNORE_LINES_SKIPPED, how many lines were skipped; for SETTINGS_APPLIED, how many files were written. */
     count?: number;
   }
-  | { type: 'conflict'; path: string; conflictPath: string }
+  /** Both contents were kept; localMoved: path now holds the server's version and conflictPath this device's (else the other way round). */
+  | { type: 'conflict'; path: string; conflictPath: string; localMoved?: true }
   | { type: 'merged'; path: string }
   | { type: 'remote-change'; path: string; action: 'write' | 'delete' };
 

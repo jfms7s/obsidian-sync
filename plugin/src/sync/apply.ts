@@ -3,7 +3,7 @@ import type { RemoteVersion } from '../api/types';
 import { decryptMeta, fileIdFor, type FileMeta } from '../crypto/objects';
 import { CryptoError } from '../crypto/primitives';
 import { mergeJsonSettings } from '../merge/json-merge';
-import { merge3 } from '../merge/merge3';
+import { merge3, sameLines } from '../merge/merge3';
 import { deletedVersionOf, type FileRecord, type PendingCommit } from '../state/store';
 import { equalBytes, fromHex, toHex, utf8 } from '../util/bytes';
 import { caseFold } from '../util/path';
@@ -12,6 +12,7 @@ import { deviceLabel, evictBlockingFile, freeCopyPath, moveToCopy, saveBeside } 
 import { decodeText, downloadContent, hashHex } from './content';
 import type { SyncContext } from './context';
 import { applyKey, clearFailure, isDeferred, isFileError, recordFailure } from './failures';
+import { firstMeeting, type FirstMeeting } from './first-link';
 import { isSyncedHere, readLocal } from './local';
 import { rememberBeforeWrite, rememberWritten } from './settings-files';
 
@@ -237,9 +238,12 @@ async function applyWithRetries(
   let content: Uint8Array | null = null;
   const remote = async (): Promise<Uint8Array> => (content ??= await (prefetched ?? downloadContent(ctx.api, ctx.ring, v, meta.contentHash)));
   const baseText = baseTextOf(ctx, fileId, landed);
+  let history: RemoteVersion[] | null = null;
+  const meet = async (localHash: string, size: number): Promise<FirstMeeting | null> =>
+    firstMeeting(ctx, v, (history ??= await ctx.api.history(ctx.ring.vaultId, v.fileId)), localHash, size);
 
   for (let attempt = 0; attempt < 5; attempt++) {
-    if (await tryApply(ctx, v, meta, rec, fileId, versionId, contentHash, remote, baseText)) return;
+    if (await tryApply(ctx, v, meta, rec, fileId, versionId, contentHash, remote, baseText, meet)) return;
   }
   // The local file changed under us on every attempt: it is being edited.
   // Leave the record as it was; the push of that edit will conflict and
@@ -300,6 +304,27 @@ async function stillAsRead(ctx: SyncContext, path: string, local: { stat: FileSt
 }
 
 /**
+ * Writes data at path in place of local (whose content hashes to
+ * localHash), which first moves to a conflict copy when keep is set: a
+ * device's first sync leaves the name to the vault (first-link.ts).
+ * Returns the engine clock right before the write, or null when the file
+ * changed meanwhile.
+ */
+async function replaceKeepingLocal(ctx: SyncContext, path: string, local: { stat: FileStat }, localHash: string, keep: boolean, data: Uint8Array): Promise<number | null> {
+  if (!(await stillAsRead(ctx, path, local, localHash))) return null;
+  let there: FileStat | null = local.stat;
+  if (keep) {
+    const copy = await freeConflictPath(ctx, path, ctx.deviceName);
+    if (!(await ctx.adapter.rename(path, copy, expectFor(local.stat)))) return null;
+    await ctx.state.markDirty(copy);
+    ctx.emit({ type: 'conflict', path, conflictPath: copy, localMoved: true });
+    there = null;
+  }
+  const writtenAt = ctx.clock.now();
+  return (await ctx.adapter.write(path, data, expectFor(there))) ? writtenAt : null;
+}
+
+/**
  * Whether the server's newest version of rec's file is a deletion. While the
  * old name of a case-only rename is still live there, the version naming it
  * in renamedFrom may have renamed some other file of that name (one that
@@ -315,7 +340,7 @@ async function deletedOnServer(ctx: SyncContext, rec: FileRecord): Promise<boole
 /** One attempt; false when a write precondition failed because the local file changed meanwhile. */
 async function tryApply(
   ctx: SyncContext, v: RemoteVersion, meta: FileMeta, rec: FileRecord | undefined, fileId: string, versionId: string,
-  contentHash: string | null, remote: () => Promise<Uint8Array>, baseText: () => Promise<string>,
+  contentHash: string | null, remote: () => Promise<Uint8Array>, baseText: () => Promise<string>, meet: (localHash: string, size: number) => Promise<FirstMeeting | null>,
 ): Promise<boolean> {
   const path = meta.path;
   const { adapter, state } = ctx;
@@ -405,7 +430,9 @@ async function tryApply(
   const synced = isSyncedHere(rec);
   const liveBase = synced && !rec.deleted;
   const localHash = local ? await hashHex(local.data) : null;
-  const localChanged = local ? !(liveBase && localHash === rec.contentHash) : liveBase;
+  // A local file this device never synced (first-link.ts): 'older' counts as unchanged.
+  const meeting = !rec && local && localHash !== contentHash ? await meet(localHash!, local.data.length) : null;
+  const localChanged = local ? meeting !== 'older' && !(liveBase && localHash === rec.contentHash) : liveBase;
 
   if (v.deleted) {
     if (local && !localChanged) {
@@ -465,6 +492,15 @@ async function tryApply(
     await state.recordSynced(record(fileId, path, versionId, v, contentHash, -1), text);
     if (merged !== null && merged !== text) await state.markDirty(path);
     if (merged !== null) ctx.emit({ type: 'merged', path });
+    return true;
+  }
+  if (meeting === 'differs') {
+    // An empty file, or one that differs only in line endings, holds nothing to keep.
+    const keep = local.data.length > 0 && !(text !== null && localText !== null && sameLines(localText, text));
+    const writtenAt = await replaceKeepingLocal(ctx, path, local, localHash!, keep, data);
+    if (writtenAt === null) return false;
+    await state.recordSynced(await recordWritten(ctx, path, writtenAt, record(fileId, path, versionId, v, contentHash, -1)), text);
+    ctx.emit({ type: 'remote-change', path, action: 'write' });
     return true;
   }
   if (text !== null && localText !== null) {

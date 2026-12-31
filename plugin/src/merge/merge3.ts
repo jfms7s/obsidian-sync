@@ -29,6 +29,11 @@ function lf(s: string): string {
   return s.replace(/\r\n/g, '\n');
 }
 
+/** Whether two texts differ at most in their line endings. */
+export function sameLines(a: string, b: string): boolean {
+  return lf(a) === lf(b);
+}
+
 function withEol(s: string, eol: Eol): string {
   return eol === '\n' ? s : s.replace(/\n/g, '\r\n');
 }
